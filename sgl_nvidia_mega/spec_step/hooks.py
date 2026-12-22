@@ -341,6 +341,16 @@ def _sampling(*args, **kwargs):
     return tree_speculative_sampling_target_only(*args, **kwargs)
 
 
+def around_prepare_mamba_track_for_verify(original, batch, *args, **kwargs):
+    """Skip the in-step build when the step-graph runner already built the slots on the
+    host for this batch (``EagleStepCudaGraphRunner._prepare_mamba_track``)."""
+    from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
+
+    if getattr(batch, MAMBA_TRACK_PREPARED_ATTR, False):
+        return None
+    return original(batch, *args, **kwargs)
+
+
 # ------------------------------------------------------------- registration
 
 
@@ -376,6 +386,11 @@ def hooks():
                 f"{_SPEC_UTILS}.generate_simulated_accept_index",
                 "AROUND",
                 around_override("spec_simulated_accept_index"),
+            ),
+            (
+                f"{_SPEC_UTILS}.prepare_mamba_track_for_verify",
+                "AROUND",
+                around_prepare_mamba_track_for_verify,
             ),
             (
                 "sglang.srt.sampling.host_verify_tree.HostVerifyTree.from_device",

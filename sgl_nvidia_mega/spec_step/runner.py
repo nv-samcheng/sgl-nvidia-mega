@@ -115,7 +115,17 @@ SGLANG_READS = {
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/cuda_utils.py": (
         "checkCudaErrors",
     ),
-    "srt/speculative/spec_utils.py": ("sample_simulated_acc_len",),
+    "srt/speculative/spec_utils.py": (
+        "sample_simulated_acc_len",
+        "prepare_mamba_track_for_verify",
+    ),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "HybridLinearAttnBackend",
+        "MambaAttnBackendBase",
+        "_validate_mamba_replay_state_indices",
+        "replayssm_write_pos_list",
+        "attn_backend_list",
+    ),
     "srt/sampling/grammar_mask.py": ("_generate_token_bitmask",),
     "kernels/ops/memory/small_copy.py": ("try_small_copy",),
 }
@@ -153,7 +163,17 @@ _CAPTURE_STREAM_NAME = "speculative_step_cuda_graph"
 # Device tensors of the schedule batch that a decode step reads and that change
 # from step to step. Every CUDA tensor of the draft input and of the sampling
 # info is a per-step input as well, except the ones listed as step outputs.
-_BATCH_STEP_INPUTS = ("req_pool_indices", "seq_lens", "orig_seq_lens")
+_BATCH_STEP_INPUTS = (
+    "req_pool_indices",
+    "seq_lens",
+    "orig_seq_lens",
+    # Mamba extra-buffer radix tracking: the verify's checkpoint slots. Built on the host
+    # before each replay (``_prepare_mamba_track``) and copied in like any other input.
+    "mamba_track_indices",
+)
+# Set on a batch whose mamba track indices ``_prepare_mamba_track`` already built; the
+# ``prepare_mamba_track_for_verify`` hook (spec_step/hooks.py) then leaves them alone.
+MAMBA_TRACK_PREPARED_ATTR = "_mega_step_graph_mamba_track_prepared"
 # Assigned by the decode step before anything reads them (the capture copy sets
 # them to None, so a read before the assignment fails the capture loudly).
 _BATCH_STEP_OUTPUTS = ("input_ids", "out_cache_loc")
@@ -194,6 +214,37 @@ def out_graph_metadata_capturable(backend, forward_mode: ForwardMode) -> bool:
             or forward_mode.is_target_verify()
             or forward_mode.is_draft_extend_v2()
         )
+    return _hybrid_linear_capturable(backend, forward_mode)
+
+
+def _hybrid_linear_capturable(backend, forward_mode: ForwardMode) -> bool:
+    """Hybrid linear-attention backends (e.g. GLM-5.3-Flash: DSA full attention + KDA linear
+    attention). The wrapper's prep is its children's preps. A linear (mamba-family) child's
+    ``_replay_metadata`` for decode / target verify is device work on static buffers
+    (``fused_replay_state_indices`` or the gather/translate chain, the track-slot copy, the
+    static query_start_loc copy) as long as (a) the per-step decode ReplaySSM ring is off (its
+    GDN force-flush reads ``seq_lens_cpu`` and advances a cursor), (b) the debug replay-index
+    validation (a D2H sync) is off, and (c) the backend does not declare host work per
+    replay. The same prep is what SGLANG_ENABLE_METADATA_GLUE_GRAPH already captures."""
+    try:
+        from sglang.srt.layers.attention import hybrid_linear_attn_backend as hla
+    except ImportError:
+        return False
+    if isinstance(backend, hla.HybridLinearAttnBackend):
+        return all(
+            out_graph_metadata_capturable(b, forward_mode)
+            for b in backend.attn_backend_list
+        )
+    if isinstance(backend, hla.MambaAttnBackendBase):
+        if not (forward_mode.is_decode() or forward_mode.is_target_verify()):
+            return False
+        if getattr(backend, "requires_eager_metadata", False):
+            return False
+        if getattr(hla, "_validate_mamba_replay_state_indices", False):
+            return False
+        if getattr(backend, "replayssm_write_pos_list", None) is not None:
+            return False
+        return True
     return False
 
 
@@ -688,7 +739,9 @@ class EagleStepCudaGraphRunner:
             return "host sequence lengths"
         if batch.hisparse_coordinator is not None:
             return "hisparse"
-        if batch.mamba_track_indices is not None:
+        if batch.mamba_track_indices is not None and not getattr(
+            batch, MAMBA_TRACK_PREPARED_ATTR, False
+        ):
             return "mamba state tracking"
         if batch.multimodal_inputs is not None and any(
             x is not None for x in batch.multimodal_inputs
@@ -760,6 +813,7 @@ class EagleStepCudaGraphRunner:
         if self._in_worker_call or self.disabled_reason is not None:
             return None
         self._num_steps_seen += 1
+        self._prepare_mamba_track(batch)
         reason = self._ineligible_reason(batch, pp_proxy_tensors)
         if reason is not None:
             self._fallback(reason)
@@ -798,6 +852,30 @@ class EagleStepCudaGraphRunner:
         return self._capture_and_replay(
             key, batch, step_tensors, on_publish, grammar_barrier
         )
+
+    @staticmethod
+    def _prepare_mamba_track(batch: ScheduleBatch) -> None:
+        """Build the verify's mamba checkpoint slots on the host, before the step.
+
+        ``prepare_for_verify`` calls ``prepare_mamba_track_for_verify`` inside the step: a
+        host list plus a pinned host-to-device copy, which a capture would freeze at its
+        capture-time values. Running it here instead (same function, same batch, before the
+        replay or the regular step; it mutates no request or pool state) turns its output into
+        an ordinary per-step device input (``_BATCH_STEP_INPUTS``); the hook on
+        ``prepare_mamba_track_for_verify`` then skips the in-step call for this batch."""
+        if getattr(batch, MAMBA_TRACK_PREPARED_ATTR, False):
+            return
+        if batch.forward_mode.is_idle() or batch.spec_info is None:
+            return
+        from sglang.srt.runtime_context import get_exec
+
+        if not get_exec().mamba.enable_mamba_extra_buffer:
+            return
+        from sglang.srt.speculative import spec_utils
+
+        # The hooked function runs the original while the flag is unset.
+        spec_utils.prepare_mamba_track_for_verify(batch)
+        setattr(batch, MAMBA_TRACK_PREPARED_ATTR, True)
 
     # ------------------------------------------------------- warmup probe
 
