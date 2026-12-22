@@ -9,6 +9,7 @@
 #include <torch/extension.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <vector>
 
 #include "oneshot_ar_mhc_sm103.cuh"
@@ -20,6 +21,40 @@ inline int pick_splits_k_oneshot(int M) {
     if (M <= 16) return 16;
     if (M <= 32) return 8;
     return 4;
+}
+
+// ---- opt/ar-mhc: cluster AR+mHC path (KERNEL 3). Default OFF.
+//   SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER=1        enable (needs PDL on; M <= max_m below)
+//   SGLANG_NVIDIA_MEGA_ARMHC_FAST_SINKHORN=0  keep the 16-lane Sinkhorn (default 1 = 4-lane, bit-identical)
+//   SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1      launch_dependents right after the PDL wait (default 0)
+//   SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M=8  largest M routed to the cluster path (default 8:
+//                                              bit-identical to KERNEL 1 there; above 8 KERNEL 1
+//                                              uses splits_k 16/8 and the dot partial order differs)
+// set_ar_mhc_cluster_mode() overrides the env at runtime (benchmarks / A-B in one process).
+struct ClusterMode {
+    bool init = false;
+    int enabled = 0;
+    int flags = 1;      // bit0 fast Sinkhorn, bit1 early PDL trigger
+    int max_m = 8;
+    int prepared_ws = 0;  // world size whose instantiations got their cluster attribute
+    int max_active = 0;
+};
+static ClusterMode g_cl;
+
+static int env_int(const char* name, int dflt) {
+    const char* v = std::getenv(name);
+    if (v == nullptr || *v == '\0') return dflt;
+    return std::atoi(v);
+}
+
+static void cluster_mode_init() {
+    if (g_cl.init) return;
+    g_cl.init = true;
+    g_cl.enabled = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", 0);
+    const int fast = env_int("SGLANG_NVIDIA_MEGA_ARMHC_FAST_SINKHORN", 1);
+    const int early = env_int("SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL", 0);
+    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0);
+    g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
 }
 
 struct IpcRingState {
@@ -42,6 +77,38 @@ __global__ void fill_sentinel_u32_kernel(uint32_t* ptr, int64_t n_u32) {
 }
 
 }  // namespace
+
+
+static cudaError_t dispatch_ar_mhc(
+    const oneshot_ar_mhc::OneshotArMhcParams& p, const IpcRingState& st, int64_t splits_k_override,
+    bool use_pdl, cudaStream_t stream, int deferred_mode) {
+    cluster_mode_init();
+    if (g_cl.enabled && use_pdl && p.M <= g_cl.max_m && (splits_k_override <= 0 || splits_k_override == 32)) {
+        if (g_cl.prepared_ws != st.world_size) {
+            // First use is expected outside graph capture (warmup); prepare is idempotent.
+            g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(st.world_size);
+            g_cl.prepared_ws = st.world_size;
+        }
+        if (g_cl.max_active > 0) {
+            return oneshot_ar_mhc::launch_oneshot_ar_mhc_cluster(p, st.world_size, g_cl.flags, stream, deferred_mode);
+        }
+    }
+    const int splits_k = (splits_k_override > 0) ? static_cast<int>(splits_k_override) : pick_splits_k_oneshot(p.M);
+    return oneshot_ar_mhc::launch_oneshot_ar_mhc(p, st.world_size, splits_k, use_pdl, stream, deferred_mode);
+}
+
+// mode < 0 leaves that field unchanged. Returns {enabled, flags, max_m, max_active_clusters}.
+std::vector<int64_t> set_ar_mhc_cluster_mode(int64_t enabled, int64_t flags, int64_t max_m, int64_t world_size) {
+    cluster_mode_init();
+    if (enabled >= 0) g_cl.enabled = static_cast<int>(enabled);
+    if (flags >= 0) g_cl.flags = static_cast<int>(flags);
+    if (max_m >= 0) g_cl.max_m = static_cast<int>(max_m);
+    if (world_size == 2 || world_size == 4) {
+        g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(static_cast<int>(world_size));
+        g_cl.prepared_ws = static_cast<int>(world_size);
+    }
+    return {g_cl.enabled, g_cl.flags, g_cl.max_m, g_cl.max_active};
+}
 
 torch::Tensor alloc_ipc_ring_buf(int64_t ring_id, int64_t world_size, int64_t max_m) {
     TORCH_CHECK(ring_id >= 0 && ring_id < 4, "ring_id out of range");
@@ -194,7 +261,7 @@ void oneshot_ar_mhc_run(
     p.hc_post_mult = static_cast<float>(hc_post_mult);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    cudaError_t err = oneshot_ar_mhc::launch_oneshot_ar_mhc(p, st.world_size, splits_k, use_pdl, stream, false);
+    cudaError_t err = dispatch_ar_mhc(p, st, splits_k_override, use_pdl, stream, 0);
     TORCH_CHECK(err == cudaSuccess, "launch_oneshot_ar_mhc failed: ", cudaGetErrorString(err));
 }
 
@@ -278,7 +345,7 @@ void oneshot_deferred_moe_ar_mhc_run(
     p.hc_post_mult = static_cast<float>(hc_post_mult);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    cudaError_t err = oneshot_ar_mhc::launch_oneshot_ar_mhc(p, st.world_size, splits_k, use_pdl, stream, 1);
+    cudaError_t err = dispatch_ar_mhc(p, st, splits_k_override, use_pdl, stream, 1);
     TORCH_CHECK(err == cudaSuccess, "launch_oneshot_ar_mhc(deferred_moe) failed: ", cudaGetErrorString(err));
 }
 
@@ -352,7 +419,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     p.hc_post_mult = static_cast<float>(hc_post_mult);
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
-    cudaError_t err = oneshot_ar_mhc::launch_oneshot_ar_mhc(p, st.world_size, splits_k, use_pdl, stream, 2);
+    cudaError_t err = dispatch_ar_mhc(p, st, splits_k_override, use_pdl, stream, 2);
     TORCH_CHECK(err == cudaSuccess, "launch_oneshot_ar_mhc(deferred_fp32) failed: ", cudaGetErrorString(err));
 }
 
@@ -403,5 +470,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("oneshot_ar_mhc_run", &oneshot_ar_mhc_run, "Fused 1-shot AR + mHC Boundary");
     m.def("oneshot_deferred_moe_ar_mhc_run", &oneshot_deferred_moe_ar_mhc_run, "Fused Deferred MoE Finalize + AR + mHC Boundary");
     m.def("oneshot_deferred_fp32_ar_mhc_run", &oneshot_deferred_fp32_ar_mhc_run, "Fused Deferred FP32 Zero + Shared + AR + mHC Boundary");
+    m.def("set_ar_mhc_cluster_mode", &set_ar_mhc_cluster_mode,
+          "opt/ar-mhc: (enabled, flags, max_m, world_size) -> [enabled, flags, max_m, max_active_clusters]");
     m.def("oneshot_ar_rmsnorm_run", &oneshot_ar_rmsnorm_run, "Fused 1-shot AR + RMSNorm(4096)");
 }
