@@ -191,6 +191,15 @@ _UNSUPPORTED_ENVS = (
     envs.SGLANG_ENABLE_ASYNC_ASSERT,
     envs.SGLANG_SANITIZE_NAN_LOGITS,
 )
+# Graphs replayed inside the step that are not per-stage FullCudaGraphBackend graphs: the
+# step capture cannot splice them, and the post-verify graphs draw the simulated acceptance
+# length from their own host RNG, which a capture would freeze. Their eager work is captured
+# into the step graph instead, so turning them off loses nothing under the step graph.
+_UNSUPPORTED_ENVS += tuple(
+    getattr(envs, name)
+    for name in ("SGLANG_ENABLE_EAGLE_POST_VERIFY_CUDA_GRAPH",)
+    if hasattr(envs, name)
+)
 
 
 def out_graph_metadata_capturable(backend, forward_mode: ForwardMode) -> bool:
