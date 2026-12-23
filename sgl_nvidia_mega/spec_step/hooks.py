@@ -45,7 +45,11 @@ SGLANG_READS = {
     ),
     "srt/managers/tp_worker.py": ("sampling_barrier",),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
-    "srt/speculative/spec_utils.py": ("generate_simulated_accept_index",),
+    "srt/speculative/spec_utils.py": (
+        "generate_simulated_accept_index",
+        "SIMULATE_ACC_LEN",
+        "simulated_acc_len_generator",
+    ),
     "srt/sampling/grammar_mask.py": ("build_verify_grammar_mask",),
     "srt/sampling/host_verify_tree.py": (
         "HostVerifyTree",
@@ -136,6 +140,29 @@ def after_cleanup(result, self, *args, **kwargs):
 # ------------------------------------------------------------- the worker
 
 
+def _ensure_simulated_acc_len_rng(worker) -> None:
+    """Simulated acceptance (benchmarking): draw the forced lengths from SGLang's own
+    dedicated, server-seeded generator, as the stock worker does when its post-verify
+    graphs are on. The step graph needs those graphs off, which leaves the worker
+    without the generator, and the draws would come from the process-global CPU RNG
+    instead: a stream any other host code on one TP rank can advance, desynchronizing
+    the ranks' accepted lengths. Same distribution either way."""
+    from sglang.srt.speculative import spec_utils
+
+    if spec_utils.SIMULATE_ACC_LEN <= 0:
+        return
+    if getattr(worker, "_simulated_acc_len_rng", None) is not None:
+        return
+    make = getattr(spec_utils, "simulated_acc_len_generator", None)
+    if make is None:
+        return
+    worker._simulated_acc_len_rng = make(worker.target_worker.random_seed)
+    logger.info(
+        "Simulated acceptance draws from the dedicated server-seeded generator "
+        "(EAGLE post-verify graphs off)."
+    )
+
+
 def after_init_cuda_graphs(result, self, *args, **kwargs):
     from sgl_nvidia_mega.spec_step.runner import (
         EagleStepCudaGraphRunner,
@@ -145,6 +172,7 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
     self.step_cuda_graph_runner = None
     if not self._hosts_draft:
         return
+    _ensure_simulated_acc_len_rng(self)
     reason = step_cuda_graph_unsupported_reason(self.server_args)
     if reason is not None:
         logger.warning(

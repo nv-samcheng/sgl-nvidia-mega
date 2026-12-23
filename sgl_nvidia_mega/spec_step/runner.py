@@ -595,7 +595,7 @@ class _StepGraph:
     # Simulated acceptance: device length read by the graph and the arguments
     # of the host draw.
     sim_accept_len: Optional[torch.Tensor] = None
-    sim_draw_args: Optional[Tuple[float, str, int]] = None
+    sim_draw_args: Optional[Tuple[float, str, int, Optional[torch.Generator]]] = None
     grammar: Optional[_GrammarStep] = None
     num_replays: int = 0
     memory_bytes: int = 0
@@ -1049,7 +1049,7 @@ class EagleStepCudaGraphRunner:
         # Simulated acceptance (benchmarking): whenever the step applies it, the
         # length comes from this device scalar, drawn on the host per replay.
         sim_accept_len = torch.ones(1, dtype=torch.int32, device=self.device)
-        draw_args: List[Tuple[float, str, int]] = []
+        draw_args: List[Tuple[float, str, int, Optional[torch.Generator]]] = []
         overrides = {
             "spec_simulated_accept_index": self._simulated_accept_override(
                 sim_accept_len, draw_args
@@ -1147,9 +1147,17 @@ class EagleStepCudaGraphRunner:
             simulate_acc_len: float = spec_utils.SIMULATE_ACC_LEN,
             simulate_acc_method: str = spec_utils.SIMULATE_ACC_METHOD,
             simulate_acc_token_mode: str = spec_utils.SIMULATE_ACC_TOKEN_MODE,
+            generator: Optional[torch.Generator] = None,
         ):
+            # ``generator``: the worker's forced-length RNG that SGLang's verify passes
+            # (None = the global CPU RNG). The replay draws from the same generator,
+            # so the step graph consumes the eager path's stream, one draw per step.
+            # (Without this parameter the call raised a TypeError inside the capture
+            # and every simulated-acceptance key fell back to the regular step.)
             assert simulate_acc_len > 0.0
-            draw_args.append((simulate_acc_len, simulate_acc_method, spec_steps + 1))
+            draw_args.append(
+                (simulate_acc_len, simulate_acc_method, spec_steps + 1, generator)
+            )
             return simulated_accept_index_from_device_length(
                 accept_index,
                 predict,
@@ -1180,7 +1188,10 @@ class EagleStepCudaGraphRunner:
         else:
             # The copy that last read this slot was enqueued steps ago.
             event.synchronize()
-        self._sim_host[slot] = sample_simulated_acc_len(*step.sim_draw_args)
+        acc_len, method, max_len, generator = step.sim_draw_args
+        self._sim_host[slot] = sample_simulated_acc_len(
+            acc_len, method, max_len, generator=generator
+        )
         step.sim_accept_len.copy_(self._sim_host[slot : slot + 1], non_blocking=True)
         event.record()
 
