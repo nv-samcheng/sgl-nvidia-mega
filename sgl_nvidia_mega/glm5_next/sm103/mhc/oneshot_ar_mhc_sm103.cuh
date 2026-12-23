@@ -161,6 +161,21 @@ __device__ __forceinline__ unsigned long long global_timer_ns() {
     return t;
 }
 
+// ---- opt/ar-mhc phase profiler (compile-time, -DARMHC_PROF; zero cost when off).
+// Row 0 / CTA 0 / thread 0 (cluster kernel) or the last CTA's thread 0 (KERNEL 1) records
+// %globaltimer and clock64 at phase points; written at g_armhc_prof[step & 63][0..15 | 16..31].
+#ifdef ARMHC_PROF
+__device__ unsigned long long g_armhc_prof[64][32];
+#define ARMHC_PROF_DECL(cond) const bool prof_on_ = (cond); unsigned long long pg_[16] = {0}, pc_[16] = {0}
+#define ARMHC_TS(i) do { if (prof_on_) { pg_[i] = global_timer_ns(); pc_[i] = clock64(); } } while (0)
+#define ARMHC_PROF_FLUSH(cond, stepv) do { if (prof_on_ && (cond)) { _Pragma("unroll") for (int i_ = 0; i_ < 16; ++i_) { \
+    g_armhc_prof[(stepv) & 63u][i_] = pg_[i_]; g_armhc_prof[(stepv) & 63u][16 + i_] = pc_[i_]; } } } while (0)
+#else
+#define ARMHC_PROF_DECL(cond) do {} while (0)
+#define ARMHC_TS(i) do {} while (0)
+#define ARMHC_PROF_FLUSH(cond, stepv) do {} while (0)
+#endif
+
 struct PollDeadline {
     unsigned long long start = 0;
     uint32_t iters = 0;
@@ -351,6 +366,14 @@ struct OneshotArMhcParams {
     float hc_eps;
     float norm_eps;
     float hc_post_mult;
+    // opt/ar-mhc deferred Sinkhorn (cluster kernel only; KERNEL 1 requires both 0):
+    //   comb_in_raw:  prev_comb holds the 16 pre-softmax comb logits written by a producer with
+    //                 comb_out_raw; this kernel runs softmax + Sinkhorn on them (in every CTA,
+    //                 overlapped with the AR) before hc_post.
+    //   comb_out_raw: write the 16 comb logits to next_comb instead of the Sinkhorn result
+    //                 (the consumer finishes it; finalize_raw_comb() for any other reader).
+    int comb_in_raw;
+    int comb_out_raw;
 };
 
 template <int kWorldSize, int kSplitsK, int kSinkhornIters = 20, bool kUsePDL = true, int kDeferredMode = 0>
@@ -374,6 +397,8 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
     __shared__ float smem_mix[32];
     __shared__ float smem_pre[4];
     __shared__ int is_last_cta;
+    ARMHC_PROF_DECL(t == 0 && tid == 0);
+    ARMHC_TS(0);
 
     // 4 warps -> 6 channels/warp
     const float* fn[6];
@@ -392,6 +417,7 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
     if constexpr (kUsePDL) {
         pdl_wait();
     }
+    ARMHC_TS(1);
 
     // Monotonic per-row step counter (acquire-read after PDL wait, release-updated by winning CTA)
     const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
@@ -674,10 +700,13 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
     if (tid == 0) {
         is_last_cta = (atomic_add_acq_rel_gpu(p.tickets + t, 1u) == static_cast<uint32_t>(kSplitsK - 1)) ? 1 : 0;
     }
+    ARMHC_TS(5);
     __syncthreads();
+    ARMHC_TS(6);
     if (!is_last_cta) {
         return;
     }
+    ARMHC_TS(7);
 
     // Phase 2: 128 threads -> 4 uint4/thread (all 512 uint4s = 4096 BF16)
     const __nv_bfloat16* r_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
@@ -715,6 +744,7 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
         }
         smem_mix[lane] = sum_v;
         __syncwarp();
+        ARMHC_TS(8);
 
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -731,8 +761,10 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
             t, (lane < 16), p.next_post, p.next_comb,
             p.rms_eps, p.hc_eps, p.hc_post_mult);
         if (lane < 4) smem_pre[lane] = pre;
+        ARMHC_TS(9);
     }
     __syncthreads();
+    ARMHC_TS(10);
 
     const float p0 = smem_pre[0], p1 = smem_pre[1], p2 = smem_pre[2], p3 = smem_pre[3];
     float val[4][8];
@@ -796,6 +828,8 @@ __global__ __launch_bounds__(128) void oneshot_ar_mhc_kernel(
         st_release_gpu_u32(p.tickets + t, 0u);
         st_release_gpu_u32(p.row_steps + t, step + 1u);
     }
+    ARMHC_TS(14);
+    ARMHC_PROF_FLUSH(true, step);
     if constexpr (kUsePDL) {
         pdl_trigger();
     }
@@ -1172,6 +1206,68 @@ __device__ __forceinline__ void cluster_wait_acquire() {
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
+// ---- Deferred-Sinkhorn split of sinkhorn_16lane_core (same instruction sequence, two halves).
+// Head: rsqrt, pre, post and the comb logit c of lane (j = l16 >> 2, k = l16 & 3).
+__device__ __forceinline__ float mhc_head_16lane(
+    int l16, const float* __restrict__ mix_row, const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base, float rms_eps, float hc_eps, float hc_post_mult,
+    float& post_out, float& c_out) {
+    const int k = l16 & 3;
+    const int j = l16 >> 2;
+    const float sq     = mix_row[24];
+    const float a_pre  = mix_row[k];
+    const float a_post = mix_row[4 + k];
+    const float a_comb = mix_row[8 + j * 4 + k];
+    constexpr float kInvK = 1.0f / static_cast<float>(kDimK);
+    constexpr float kNegLog2e = -1.44269502162933349609375f;
+    const float rsqrt_s = div_full(1.0f, sqrt_approx_ftz(fma_rn(kInvK, sq, rms_eps)));
+    const float s0 = __ldg(hc_scale + 0);
+    const float s1 = __ldg(hc_scale + 1);
+    const float s2 = __ldg(hc_scale + 2);
+    float x_pre = fma_rn(mul_f32(a_pre, rsqrt_s), s0, __ldg(hc_base + k));
+    const float pre = add_f32(div_full(1.0f, add_f32(ex2_approx(mul_f32(x_pre, kNegLog2e)), 1.0f)), hc_eps);
+    float x_post = fma_rn(mul_f32(a_post, rsqrt_s), s1, __ldg(hc_base + 4 + k));
+    float post = div_full(1.0f, add_f32(ex2_approx(mul_f32(x_post, kNegLog2e)), 1.0f));
+    post_out = mul_f32(post, hc_post_mult);
+    c_out = fma_rn(mul_f32(a_comb, rsqrt_s), s2, __ldg(hc_base + 8 + j * 4 + k));
+    return pre;
+}
+
+// Tail: row softmax + Sinkhorn on the 16-lane layout (all 32 lanes must call it: full-mask shuffles,
+// lanes 16-31 mirror 0-15).
+template <int kSinkhornIters>
+__device__ __forceinline__ float sinkhorn_tail_16lane(float c, float hc_eps) {
+    constexpr float kLog2e = 1.44269502162933349609375f;
+    float m = max_f32(c, bfly(c, 2));
+    m = max_f32(m, bfly(m, 1));
+    c = ex2_approx(mul_f32(sub_f32(c, m), kLog2e));
+    float t = add_f32(c, bfly(c, 2));
+    t = add_f32(t, bfly(t, 1));
+    c = add_f32(div_full(c, t), hc_eps);
+    t = add_f32(c, bfly(c, 8));
+    t = add_f32(t, bfly(t, 4));
+    c = div_full(c, add_f32(t, hc_eps));
+    #pragma unroll 1
+    for (int it = 1; it < kSinkhornIters; ++it) {
+        t = add_f32(c, bfly(c, 2));
+        t = add_f32(t, bfly(t, 1));
+        c = div_full(c, add_f32(t, hc_eps));
+        t = add_f32(c, bfly(c, 8));
+        t = add_f32(t, bfly(t, 4));
+        c = div_full(c, add_f32(t, hc_eps));
+    }
+    return c;
+}
+
+// finalize_raw_comb: raw [M,16] logits -> Sinkhorn comb [M,16] (grid M, 32 threads).
+__global__ void finalize_raw_comb_kernel(const float* __restrict__ raw, float* __restrict__ out, float hc_eps) {
+    const int t = blockIdx.x;
+    const int l16 = threadIdx.x & 15;
+    float c = raw[static_cast<int64_t>(t) * 16 + l16];
+    c = sinkhorn_tail_16lane<20>(c, hc_eps);
+    if (threadIdx.x < 16) out[static_cast<int64_t>(t) * 16 + l16] = c;
+}
+
 // Bit-identical replacement of sinkhorn_16lane_core on 4 lanes (q = lane & 3).
 // Lane q: pre/post for k = q, and comb row j = q held as c[0..3] (k = 0..3).
 template <int kSinkhornIters>
@@ -1277,6 +1373,9 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     __shared__ float smem_mix[32];
     __shared__ float smem_pre[4];
     __shared__ float smem_nsq[4];
+    __shared__ float smem_comb[16];
+    ARMHC_PROF_DECL(t == 0 && cr == 0 && tid == 0);
+    ARMHC_TS(0);
 
     // ---- Prologue (before PDL wait): ALL static weights this CTA needs.
     const float* fn[6];
@@ -1295,11 +1394,20 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     }
 
     pdl_wait();
+    ARMHC_TS(1);
     if constexpr (kEarlyTrigger) pdl_trigger();
 
     const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
     const uint32_t slot = step & 3u;
     const uint32_t clear_slot = (step + 2u) & 3u;
+
+    // Deferred Sinkhorn of the previous boundary (warp 1, overlapped with warp 0's AR).
+    if (p.comb_in_raw && warp == 1) {
+        const float craw = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
+        const float cfin = sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
+        if (lane < 16) smem_comb[lane] = cfin;
+        asm volatile("bar.arrive 1, 64;" ::: "memory");
+    }
 
     // ---- Phase 0 + 1a (warp 0: lanes 0-15 = slice 0, 16-31 = slice 1; KERNEL 1's tid < 16 work).
     if (warp == 0) {
@@ -1417,12 +1525,15 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             st_sys_u4(p.my_buf + clr_base + 1 * p.lane_stride_u4, sent_u4);
             st_sys_u4(p.my_buf + clr_base + 2 * p.lane_stride_u4, sent_u4);
         }
+        ARMHC_TS(2);
 
         float post[4], comb[16];
         #pragma unroll
         for (int i = 0; i < 4; ++i) post[i] = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + i);
-        #pragma unroll
-        for (int i = 0; i < 16; ++i) comb[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i);
+        if (!p.comb_in_raw) {
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) comb[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i);
+        }
 
         const __nv_bfloat16* r_in_row = p.residual + static_cast<int64_t>(t) * kDimK;
         uint4 rv[4];
@@ -1460,6 +1571,12 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
                 }
                 acc_u4_fp32(acc_x, rp);
             }
+        }
+        ARMHC_TS(3);
+        if (p.comb_in_raw) {
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) comb[i] = smem_comb[i];
         }
 
         const uint4 xv = pack_fp32_to_u4(acc_x);
@@ -1508,8 +1625,10 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         }
         // KERNEL 1: (sq_w0 + 0) + (0 + 0) == sq_w0.
         if ((lane & 15) == 0) smem_part[lane >> 4][24] = sq_local;
+        ARMHC_TS(4);
     }
     __syncthreads();
+    ARMHC_TS(5);
 
     // ---- Phase 1b: hc_fn dot, weights already in registers (KERNEL 1, kDotIters = 1).
     float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -1540,8 +1659,10 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     }
 
     // ---- Cluster barrier #1: partials + R_new slices of all 16 CTAs visible cluster-wide.
+    ARMHC_TS(6);
     cluster_arrive_release();
     cluster_wait_acquire();
+    ARMHC_TS(7);
     if (cr != 0) {
         // Keep this CTA's shared memory alive until CTA 0 has read it (barrier #2).
         cluster_arrive_release();
@@ -1566,6 +1687,7 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         for (int sp = 0; sp < 32; ++sp) sum_v = __fadd_rn(sum_v, v[sp]);
         smem_mix[lane] = sum_v;
         __syncwarp();
+        ARMHC_TS(8);
     }
     if (tid < 128) {
         #pragma unroll
@@ -1582,7 +1704,15 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     }
     if (warp == 0) {
         float pre;
-        if constexpr (kFastSinkhorn) {
+        if (p.comb_out_raw) {
+            float post_v, c_v;
+            pre = mhc_head_16lane(lane & 15, smem_mix, p.hc_scale, p.hc_base, p.rms_eps, p.hc_eps,
+                                  p.hc_post_mult, post_v, c_v);
+            if (lane < 16) {
+                if (lane < 4) p.next_post[static_cast<int64_t>(t) * 4 + lane] = post_v;
+                p.next_comb[static_cast<int64_t>(t) * 16 + lane] = c_v;
+            }
+        } else if constexpr (kFastSinkhorn) {
             pre = sinkhorn_4lane_core<kSinkhornIters>(
                 lane & 3, smem_mix, p.hc_scale, p.hc_base, t, (lane < 4), p.next_post, p.next_comb,
                 p.rms_eps, p.hc_eps, p.hc_post_mult);
@@ -1592,8 +1722,10 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
                 p.rms_eps, p.hc_eps, p.hc_post_mult);
         }
         if (lane < 4) smem_pre[lane] = pre;
+        ARMHC_TS(9);
     }
     __syncthreads();
+    ARMHC_TS(10);
 
     const float p0 = smem_pre[0], p1 = smem_pre[1], p2 = smem_pre[2], p3 = smem_pre[3];
     float val[4][8];
@@ -1622,6 +1754,7 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         }
     }
     // All DSMEM values are consumed: release the other 15 CTAs.
+    ARMHC_TS(11);
     cluster_arrive_release();
 
     if (tid < 128) {
@@ -1632,6 +1765,7 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         if (lane == 0) smem_nsq[warp] = sum_sq;
     }
     __syncthreads();
+    ARMHC_TS(12);
 
     if (tid < 128) {
         float total = __fadd_rn(__fadd_rn(smem_nsq[0], smem_nsq[1]), __fadd_rn(smem_nsq[2], smem_nsq[3]));
@@ -1657,12 +1791,15 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             *reinterpret_cast<uint4*>(y_row + vid * 8) = out_u;
         }
     }
+    ARMHC_TS(13);
 
     __syncthreads();
     if (tid == 0) {
         // Every CTA of this row read row_steps[t] before cluster barrier #1.
         st_release_gpu_u32(p.row_steps + t, step + 1u);
     }
+    ARMHC_TS(14);
+    ARMHC_PROF_FLUSH(true, step);
     if constexpr (!kEarlyTrigger) pdl_trigger();
     cluster_wait_acquire();
 }
