@@ -299,7 +299,7 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
     unsupported_features = (
         ("enable_two_batch_overlap", cfg.enable_two_batch_overlap),
         ("enable_single_batch_overlap", cfg.enable_single_batch_overlap),
-        ("enable_pdmux", cfg.enable_pdmux),
+        ("enable_pdmux", getattr(server_args, "enable_pdmux", False)),  # absent in the image's sglang (5c6826e)
         ("enable_lora", cfg.enable_lora or cfg.lora_paths),
         ("disaggregation_mode", cfg.disaggregation_mode != "null"),
         ("enable_hisparse", cfg.enable_hisparse),
