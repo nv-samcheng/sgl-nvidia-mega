@@ -14,6 +14,7 @@ fused with single-pass SM103 4-stream mHC boundary and:
 from __future__ import annotations
 
 import logging
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -208,6 +209,15 @@ class OneshotArMhcRuntime:
                 all_handles,
             )
             dist.barrier(group=tp_group.cpu_group)
+            # opt/ar-mhc: 16-CTA cluster AR+mHC kernel (default off). Prepare it here, outside
+            # CUDA-graph capture (sets the non-portable cluster-size attribute, checks occupancy).
+            if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0"):
+                cl = self.ext.set_ar_mhc_cluster_mode(-1, -1, -1, self.tp_size)
+                if self.tp_rank == 0:
+                    logger.info(
+                        "oneshot_ar_mhc cluster path: enabled=%d flags=%d max_m=%d max_active_clusters=%d",
+                        *cl,
+                    )
 
         # Static workspace tensors (reused across all layers & CUDA-graph replays).
         self.part_ws = torch.zeros(

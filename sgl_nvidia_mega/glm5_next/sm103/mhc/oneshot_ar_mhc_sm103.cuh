@@ -1105,4 +1105,657 @@ inline cudaError_t launch_ar_rmsnorm(
     return cudaErrorInvalidValue;
 }
 
+
+// ============================================================================
+// KERNEL 3 (opt/ar-mhc): cluster variant of KERNEL 1.
+//
+// Same math, same AR wire protocol (rotating -0.0 sentinel ring, same slots, same
+// per-row step counter) and BIT-IDENTICAL outputs to KERNEL 1 at kSplitsK = 32
+// (i.e. M <= 8 with the default split pick): every FP32 partial, every BF16
+// rounding point and every summation order of KERNEL 1 is replicated.
+//
+// What changes is only *where* the work runs and how CTAs synchronize:
+//   * one 16-CTA thread-block cluster per row; each CTA covers two of KERNEL 1's
+//     128-element slices (256 threads: warps 0-3 = slice 0, warps 4-7 = slice 1,
+//     each warp group replaying KERNEL 1's per-warp channel/lane mapping);
+//   * ALL hc_fn weights for the CTA (6 ch x 4 streams x float4 per thread) are
+//     loaded BEFORE griddepcontrol.wait (KERNEL 1 prefetched only 1 of 4 steps,
+//     leaving 3 dependent L2/HBM round trips on the critical path);
+//   * the split-K partials and R_new slices stay in shared memory; the global
+//     part_ws write + acq_rel ticket atomic + last-CTA L2 re-reads of part_ws and
+//     residual_out are replaced by one cluster barrier and DSMEM loads by CTA 0;
+//   * optional (kFastSinkhorn): Sinkhorn on 4 lanes (lane = comb row j holding its
+//     4 columns) instead of 16: the row sums become in-thread adds. Every lane of
+//     KERNEL 1's 16-lane butterfly computes (c0+c2)+(c1+c3) up to commutation of
+//     IEEE adds, so the values are bit-identical while the dependent chain loses
+//     2 shuffles per iteration;
+//   * optional (kEarlyTrigger): griddepcontrol.launch_dependents right after the
+//     PDL wait, so the next kernel's launch/prologue overlaps this kernel (the
+//     dependent still waits for this grid's completion + memory flush).
+// ============================================================================
+
+constexpr int kClCtas = 16;               // CTAs per row = cluster size (non-portable)
+constexpr int kClSub = 2;                 // KERNEL-1 (kSplitsK = 32) slices per CTA
+constexpr int kClSlice = kClSub * 128;    // 256 hidden elements per CTA
+constexpr int kClThreads = 256;
+
+__device__ __forceinline__ uint32_t smem_addr_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ uint32_t mapa_shared_cluster(uint32_t addr, uint32_t rank) {
+    uint32_t r;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(addr), "r"(rank));
+    return r;
+}
+
+__device__ __forceinline__ float ld_dsmem_f32(uint32_t addr) {
+    float v;
+    asm volatile("ld.shared::cluster.f32 %0, [%1];" : "=f"(v) : "r"(addr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ uint4 ld_dsmem_u4(uint32_t addr) {
+    uint4 v;
+    asm volatile("ld.shared::cluster.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "r"(addr)
+                 : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void cluster_arrive_release() {
+    asm volatile("barrier.cluster.arrive.release.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void cluster_wait_acquire() {
+    asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
+}
+
+// Bit-identical replacement of sinkhorn_16lane_core on 4 lanes (q = lane & 3).
+// Lane q: pre/post for k = q, and comb row j = q held as c[0..3] (k = 0..3).
+template <int kSinkhornIters>
+__device__ __forceinline__ float sinkhorn_4lane_core(
+    int q,
+    const float* __restrict__ mix_row,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    int global_row,
+    bool valid,
+    float* __restrict__ next_post_out,
+    float* __restrict__ next_comb_out,
+    float rms_eps,
+    float hc_eps,
+    float hc_post_mult) {
+    const int k = q;
+    const int j = q;
+
+    const float sq     = mix_row[24];
+    const float a_pre  = mix_row[k];
+    const float a_post = mix_row[4 + k];
+
+    constexpr float kInvK = 1.0f / static_cast<float>(kDimK);
+    constexpr float kNegLog2e = -1.44269502162933349609375f;
+    constexpr float kLog2e    =  1.44269502162933349609375f;
+
+    const float rsqrt_s = div_full(1.0f, sqrt_approx_ftz(fma_rn(kInvK, sq, rms_eps)));
+    const float s0 = __ldg(hc_scale + 0);
+    const float s1 = __ldg(hc_scale + 1);
+    const float s2 = __ldg(hc_scale + 2);
+
+    float x_pre = fma_rn(mul_f32(a_pre, rsqrt_s), s0, __ldg(hc_base + k));
+    const float pre = add_f32(div_full(1.0f, add_f32(ex2_approx(mul_f32(x_pre, kNegLog2e)), 1.0f)), hc_eps);
+
+    float x_post = fma_rn(mul_f32(a_post, rsqrt_s), s1, __ldg(hc_base + 4 + k));
+    float post = div_full(1.0f, add_f32(ex2_approx(mul_f32(x_post, kNegLog2e)), 1.0f));
+    post = mul_f32(post, hc_post_mult);
+
+    float c[4];
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        c[kk] = fma_rn(mul_f32(mix_row[8 + j * 4 + kk], rsqrt_s), s2, __ldg(hc_base + 8 + j * 4 + kk));
+    }
+
+    // Row softmax over k (in-thread). max is exact in any order.
+    const float m = max_f32(max_f32(c[0], c[2]), max_f32(c[1], c[3]));
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) c[kk] = ex2_approx(mul_f32(sub_f32(c[kk], m), kLog2e));
+
+    // KERNEL 1 lane k: (c_k + c_{k^2}) + (c_{k^1} + c_{k^3}) == (c0 + c2) + (c1 + c3) for every k.
+    float t = add_f32(add_f32(c[0], c[2]), add_f32(c[1], c[3]));
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) c[kk] = add_f32(div_full(c[kk], t), hc_eps);
+
+    // Column sums over j across the 4 lanes: same expression as KERNEL 1's bfly(8), bfly(4).
+    #pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+        float u = add_f32(c[kk], bfly(c[kk], 2));
+        u = add_f32(u, bfly(u, 1));
+        c[kk] = div_full(c[kk], add_f32(u, hc_eps));
+    }
+
+    #pragma unroll 1
+    for (int it = 1; it < kSinkhornIters; ++it) {
+        t = add_f32(add_f32(c[0], c[2]), add_f32(c[1], c[3]));
+        const float te = add_f32(t, hc_eps);
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) c[kk] = div_full(c[kk], te);
+
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            float u = add_f32(c[kk], bfly(c[kk], 2));
+            u = add_f32(u, bfly(u, 1));
+            c[kk] = div_full(c[kk], add_f32(u, hc_eps));
+        }
+    }
+
+    if (valid) {
+        next_post_out[static_cast<int64_t>(global_row) * 4 + k] = post;
+        #pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            next_comb_out[static_cast<int64_t>(global_row) * 16 + j * 4 + kk] = c[kk];
+        }
+    }
+    return pre;
+}
+
+template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+__global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
+    const __grid_constant__ OneshotArMhcParams p) {
+    static_assert(kWorldSize == 2 || kWorldSize == 4);
+    const int tid = threadIdx.x;   // 0..255
+    const int warp = tid >> 5;     // 0..7
+    const int lane = tid & 31;
+    const int cr = blockIdx.x;     // == %cluster_ctarank (cluster spans x)
+    const int t = blockIdx.y;      // row
+    const int sub = warp >> 2;     // KERNEL-1 slice within this CTA (dot phase)
+    const int wq = warp & 3;       // KERNEL-1 warp index (dot phase)
+    const int h_base_w = (cr * kClSub + sub) * 128;
+
+    __shared__ __align__(128) __nv_bfloat16 smem_r[4][kClSlice];
+    __shared__ float smem_part[kClSub][32];
+    __shared__ float smem_mix[32];
+    __shared__ float smem_pre[4];
+    __shared__ float smem_nsq[4];
+
+    // ---- Prologue (before PDL wait): ALL static weights this CTA needs.
+    const float* fn[6];
+    #pragma unroll
+    for (int c = 0; c < 6; ++c) fn[c] = p.hc_fn + static_cast<int64_t>(wq + c * 4) * kDimK;
+    float4 w[4][6];
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
+    }
+    uint4 nw[4];
+    if (cr == 0 && tid < 128) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) nw[j] = reinterpret_cast<const uint4*>(p.norm_weight)[tid + j * 128];
+    }
+
+    pdl_wait();
+    if constexpr (kEarlyTrigger) pdl_trigger();
+
+    const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
+    const uint32_t slot = step & 3u;
+    const uint32_t clear_slot = (step + 2u) & 3u;
+
+    // ---- Phase 0 + 1a (warp 0: lanes 0-15 = slice 0, 16-31 = slice 1; KERNEL 1's tid < 16 work).
+    if (warp == 0) {
+        float sq_local = 0.0f;
+        const int h_off = cr * kClSlice + lane * 8;
+        const int64_t vec_off = static_cast<int64_t>(t) * kRowVecs + (h_off >> 3);
+
+        uint4 local_u4;
+        if constexpr (kDeferredMode == 2) {
+            float4* fp32_ptr = reinterpret_cast<float4*>(p.moe_fp32 + static_cast<int64_t>(t) * kHidden + h_off);
+            float4 f0 = ld_global_cg_f4(fp32_ptr + 0);
+            float4 f1 = ld_global_cg_f4(fp32_ptr + 1);
+            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            fp32_ptr[0] = z4;
+            fp32_ptr[1] = z4;
+            float local_acc[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+            if (p.moe_shared != nullptr) {
+                const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 sf = __bfloat1622float2(s2[i]);
+                    local_acc[2 * i + 0] = add_f32(local_acc[2 * i + 0], sf.x);
+                    local_acc[2 * i + 1] = add_f32(local_acc[2 * i + 1], sf.y);
+                }
+            }
+            local_u4 = pack_fp32_to_u4(local_acc);
+        } else if constexpr (kDeferredMode == 1) {
+            float local_acc[8];
+            if (p.moe_shared != nullptr) {
+                const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 f = __bfloat1622float2(s2[i]);
+                    local_acc[2 * i + 0] = f.x;
+                    local_acc[2 * i + 1] = f.y;
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) local_acc[i] = 0.0f;
+            }
+            const int row_w = t * p.moe_weights_row_stride;
+            const int row_p = t * p.moe_perm_row_stride;
+            const int h_vec = h_off >> 3;
+            if (p.moe_top_k == 8) {
+                int pidx[8];
+                float ew[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    pidx[e] = __ldg(p.moe_perm_idx + row_p + e);
+                    ew[e] = p.moe_weights_fp32
+                        ? __ldg(reinterpret_cast<const float*>(p.moe_weights) + row_w + e)
+                        : __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(p.moe_weights) + row_w + e));
+                }
+                uint4 r_u4[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (pidx[e] >= 0) {
+                        const int64_t r_vec_off = static_cast<int64_t>(pidx[e]) * kRowVecs + h_vec;
+                        r_u4[e] = reinterpret_cast<const uint4*>(p.moe_routed)[r_vec_off];
+                    }
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (pidx[e] < 0) continue;
+                    const float wt = ew[e];
+                    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&r_u4[e]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f = __bfloat1622float2(r2[i]);
+                        local_acc[2 * i + 0] = __fmaf_rn(f.x, wt, local_acc[2 * i + 0]);
+                        local_acc[2 * i + 1] = __fmaf_rn(f.y, wt, local_acc[2 * i + 1]);
+                    }
+                }
+            } else {
+                for (int e = 0; e < p.moe_top_k; ++e) {
+                    const int perm_idx = __ldg(p.moe_perm_idx + row_p + e);
+                    if (perm_idx < 0) continue;
+                    const float wt = p.moe_weights_fp32
+                        ? __ldg(reinterpret_cast<const float*>(p.moe_weights) + row_w + e)
+                        : __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(p.moe_weights) + row_w + e));
+                    const int64_t r_vec_off = static_cast<int64_t>(perm_idx) * kRowVecs + h_vec;
+                    const uint4 r_u4 = reinterpret_cast<const uint4*>(p.moe_routed)[r_vec_off];
+                    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&r_u4);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f = __bfloat1622float2(r2[i]);
+                        local_acc[2 * i + 0] = __fmaf_rn(f.x, wt, local_acc[2 * i + 0]);
+                        local_acc[2 * i + 1] = __fmaf_rn(f.y, wt, local_acc[2 * i + 1]);
+                    }
+                }
+            }
+            local_u4 = pack_fp32_to_u4(local_acc);
+        } else {
+            local_u4 = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
+        }
+        const uint4 send_u4 = canon_u4(local_u4);
+
+        if constexpr (kWorldSize == 2) {
+            st_sys_u4(p.peer_buf[0] + static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off, send_u4);
+        } else {
+            const int64_t base_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+            st_sys_u4(p.peer_buf[0] + base_off + 0 * p.lane_stride_u4, send_u4);
+            st_sys_u4(p.peer_buf[1] + base_off + 1 * p.lane_stride_u4, send_u4);
+            st_sys_u4(p.peer_buf[2] + base_off + 2 * p.lane_stride_u4, send_u4);
+        }
+
+        const uint4 sent_u4 = make_uint4(kSentU32, kSentU32, kSentU32, kSentU32);
+        if constexpr (kWorldSize == 2) {
+            st_sys_u4(p.my_buf + static_cast<int64_t>(clear_slot) * p.slot_stride_u4 + vec_off, sent_u4);
+        } else {
+            const int64_t clr_base = static_cast<int64_t>(clear_slot) * p.slot_stride_u4 + vec_off;
+            st_sys_u4(p.my_buf + clr_base + 0 * p.lane_stride_u4, sent_u4);
+            st_sys_u4(p.my_buf + clr_base + 1 * p.lane_stride_u4, sent_u4);
+            st_sys_u4(p.my_buf + clr_base + 2 * p.lane_stride_u4, sent_u4);
+        }
+
+        float post[4], comb[16];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) post[i] = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + i);
+        #pragma unroll
+        for (int i = 0; i < 16; ++i) comb[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i);
+
+        const __nv_bfloat16* r_in_row = p.residual + static_cast<int64_t>(t) * kDimK;
+        uint4 rv[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
+
+        float acc_x[8];
+        const __nv_bfloat162* lb2 = reinterpret_cast<const __nv_bfloat162*>(&local_u4);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float2 f = __bfloat1622float2(lb2[i]);
+            acc_x[2 * i + 0] = f.x;
+            acc_x[2 * i + 1] = f.y;
+        }
+
+        if constexpr (kWorldSize == 2) {
+            const uint4* poll_ptr = p.my_buf + static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+            uint4 r0 = ld_sys_u4(poll_ptr);
+            PollDeadline dl;
+            while (has_sentinel_u4(r0)) {
+                if (dl.expired(p.deadline_ns)) __trap();
+                r0 = ld_sys_u4(poll_ptr);
+            }
+            acc_u4_fp32(acc_x, r0);
+        } else {
+            const int64_t recv_base = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+            #pragma unroll
+            for (int lane_id = 0; lane_id < 3; ++lane_id) {
+                const uint4* poll_ptr = p.my_buf + recv_base + lane_id * p.lane_stride_u4;
+                uint4 rp = ld_sys_u4(poll_ptr);
+                PollDeadline dl;
+                while (has_sentinel_u4(rp)) {
+                    if (dl.expired(p.deadline_ns)) __trap();
+                    rp = ld_sys_u4(poll_ptr);
+                }
+                acc_u4_fp32(acc_x, rp);
+            }
+        }
+
+        const uint4 xv = pack_fp32_to_u4(acc_x);
+        const __nv_bfloat162* xp  = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* rp0 = reinterpret_cast<const __nv_bfloat162*>(&rv[0]);
+        const __nv_bfloat162* rp1 = reinterpret_cast<const __nv_bfloat162*>(&rv[1]);
+        const __nv_bfloat162* rp2 = reinterpret_cast<const __nv_bfloat162*>(&rv[2]);
+        const __nv_bfloat162* rp3 = reinterpret_cast<const __nv_bfloat162*>(&rv[3]);
+
+        __nv_bfloat16* r_out_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint4 out_u;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 xx = __bfloat1622float2(xp[k]);
+                const float2 r0 = __bfloat1622float2(rp0[k]);
+                const float2 r1 = __bfloat1622float2(rp1[k]);
+                const float2 r2 = __bfloat1622float2(rp2[k]);
+                const float2 r3 = __bfloat1622float2(rp3[k]);
+
+                float ax = __fmaf_rn(post[c], xx.x, __fmul_rn(comb[0 * 4 + c], r0.x));
+                float ay = __fmaf_rn(post[c], xx.y, __fmul_rn(comb[0 * 4 + c], r0.y));
+                ax = __fmaf_rn(comb[1 * 4 + c], r1.x, ax);
+                ay = __fmaf_rn(comb[1 * 4 + c], r1.y, ay);
+                ax = __fmaf_rn(comb[2 * 4 + c], r2.x, ax);
+                ay = __fmaf_rn(comb[2 * 4 + c], r2.y, ay);
+                ax = __fmaf_rn(comb[3 * 4 + c], r3.x, ax);
+                ay = __fmaf_rn(comb[3 * 4 + c], r3.y, ay);
+
+                op[k] = __floats2bfloat162_rn(ax, ay);
+                const float2 rf = __bfloat1622float2(op[k]);
+                sq_local = __fmaf_rn(rf.x, rf.x, sq_local);
+                sq_local = __fmaf_rn(rf.y, rf.y, sq_local);
+            }
+            *reinterpret_cast<uint4*>(r_out_row + c * kHidden + h_off) = out_u;
+            *reinterpret_cast<uint4*>(&smem_r[c][lane * 8]) = out_u;
+        }
+
+        // KERNEL 1 reduced 32 lanes of which 16..31 held +0.0 (xor 16 is an exact no-op for
+        // sums of squares), then xor 8,4,2,1: the same tree within each 16-lane half.
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            sq_local = __fadd_rn(sq_local, __shfl_xor_sync(0xffffffffu, sq_local, off));
+        }
+        // KERNEL 1: (sq_w0 + 0) + (0 + 0) == sq_w0.
+        if ((lane & 15) == 0) smem_part[lane >> 4][24] = sq_local;
+    }
+    __syncthreads();
+
+    // ---- Phase 1b: hc_fn dot, weights already in registers (KERNEL 1, kDotIters = 1).
+    float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    #pragma unroll
+    for (int st = 0; st < 4; ++st) {
+        const uint2 ru = *reinterpret_cast<const uint2*>(&smem_r[st][sub * 128 + lane * 4]);
+        const __nv_bfloat162* rp = reinterpret_cast<const __nv_bfloat162*>(&ru);
+        const float2 f0 = __bfloat1622float2(rp[0]);
+        const float2 f1 = __bfloat1622float2(rp[1]);
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) {
+            acc[c] = __fmaf_rn(w[st][c].x, f0.x,
+                     __fmaf_rn(w[st][c].y, f0.y,
+                     __fmaf_rn(w[st][c].z, f1.x,
+                     __fmaf_rn(w[st][c].w, f1.y, acc[c]))));
+        }
+    }
+    #pragma unroll
+    for (int c = 0; c < 6; ++c) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            acc[c] = __fadd_rn(acc[c], __shfl_xor_sync(0xffffffffu, acc[c], off));
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int c = 0; c < 6; ++c) smem_part[sub][wq + c * 4] = acc[c];
+    }
+
+    // ---- Cluster barrier #1: partials + R_new slices of all 16 CTAs visible cluster-wide.
+    cluster_arrive_release();
+    cluster_wait_acquire();
+    if (cr != 0) {
+        // Keep this CTA's shared memory alive until CTA 0 has read it (barrier #2).
+        cluster_arrive_release();
+        cluster_wait_acquire();
+        return;
+    }
+
+    // ---- Phase 2 (CTA 0 only): KERNEL 1's last-CTA tail, fed from DSMEM.
+    const uint32_t part_addr = smem_addr_u32(&smem_part[0][0]);
+    const uint32_t r_addr = smem_addr_u32(&smem_r[0][0]);
+    uint4 r0[4], r1[4], r2[4], r3[4];
+    if (warp == 0) {
+        const int ch = (lane < kChannels) ? lane : 0;
+        float v[32];
+        #pragma unroll
+        for (int sp = 0; sp < 32; ++sp) {
+            v[sp] = ld_dsmem_f32(mapa_shared_cluster(
+                part_addr + static_cast<uint32_t>(((sp & 1) * 32 + ch) * 4), static_cast<uint32_t>(sp >> 1)));
+        }
+        float sum_v = 0.0f;
+        #pragma unroll
+        for (int sp = 0; sp < 32; ++sp) sum_v = __fadd_rn(sum_v, v[sp]);
+        smem_mix[lane] = sum_v;
+        __syncwarp();
+    }
+    if (tid < 128) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vid = tid + j * 128;
+            const uint32_t owner = static_cast<uint32_t>(vid >> 5);          // (vid * 8) / 256
+            const uint32_t loc_b = static_cast<uint32_t>((vid & 31) * 16);    // byte offset in a stream row
+            const uint32_t base = mapa_shared_cluster(r_addr, owner);
+            r0[j] = ld_dsmem_u4(base + 0 * kClSlice * 2 + loc_b);
+            r1[j] = ld_dsmem_u4(base + 1 * kClSlice * 2 + loc_b);
+            r2[j] = ld_dsmem_u4(base + 2 * kClSlice * 2 + loc_b);
+            r3[j] = ld_dsmem_u4(base + 3 * kClSlice * 2 + loc_b);
+        }
+    }
+    if (warp == 0) {
+        float pre;
+        if constexpr (kFastSinkhorn) {
+            pre = sinkhorn_4lane_core<kSinkhornIters>(
+                lane & 3, smem_mix, p.hc_scale, p.hc_base, t, (lane < 4), p.next_post, p.next_comb,
+                p.rms_eps, p.hc_eps, p.hc_post_mult);
+        } else {
+            pre = sinkhorn_16lane_core<kSinkhornIters>(
+                lane & 15, smem_mix, p.hc_scale, p.hc_base, t, (lane < 16), p.next_post, p.next_comb,
+                p.rms_eps, p.hc_eps, p.hc_post_mult);
+        }
+        if (lane < 4) smem_pre[lane] = pre;
+    }
+    __syncthreads();
+
+    const float p0 = smem_pre[0], p1 = smem_pre[1], p2 = smem_pre[2], p3 = smem_pre[3];
+    float val[4][8];
+    float sum_sq = 0.0f;
+    if (tid < 128) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&r0[j]);
+            const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&r1[j]);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&r2[j]);
+            const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&r3[j]);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 f0 = __bfloat1622float2(b0[k]);
+                const float2 f1 = __bfloat1622float2(b1[k]);
+                const float2 f2 = __bfloat1622float2(b2[k]);
+                const float2 f3 = __bfloat1622float2(b3[k]);
+                float cx = __fmaf_rn(p3, f3.x, __fmaf_rn(p2, f2.x, __fmaf_rn(p1, f1.x, __fmul_rn(p0, f0.x))));
+                float cy = __fmaf_rn(p3, f3.y, __fmaf_rn(p2, f2.y, __fmaf_rn(p1, f1.y, __fmul_rn(p0, f0.y))));
+                const float2 crr = __bfloat1622float2(__floats2bfloat162_rn(cx, cy));
+                val[j][2 * k]     = crr.x;
+                val[j][2 * k + 1] = crr.y;
+                sum_sq = __fmaf_rn(crr.x, crr.x, sum_sq);
+                sum_sq = __fmaf_rn(crr.y, crr.y, sum_sq);
+            }
+        }
+    }
+    // All DSMEM values are consumed: release the other 15 CTAs.
+    cluster_arrive_release();
+
+    if (tid < 128) {
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq = __fadd_rn(sum_sq, __shfl_xor_sync(0xffffffffu, sum_sq, off));
+        }
+        if (lane == 0) smem_nsq[warp] = sum_sq;
+    }
+    __syncthreads();
+
+    if (tid < 128) {
+        float total = __fadd_rn(__fadd_rn(smem_nsq[0], smem_nsq[1]), __fadd_rn(smem_nsq[2], smem_nsq[3]));
+        float mean, inv_rms;
+        asm("div.full.f32 %0, %1, %2;" : "=f"(mean) : "f"(total), "f"(4096.0f));
+        asm("add.f32 %0, %1, %2;" : "=f"(mean) : "f"(mean), "f"(p.norm_eps));
+        asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
+
+        __nv_bfloat16* y_row = p.x_normed + static_cast<int64_t>(t) * kHidden;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int vid = tid + j * 128;
+            const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&nw[j]);
+            uint4 out_u;
+            __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float2 wf = __bfloat1622float2(wp[k]);
+                op[k] = __floats2bfloat162_rn(
+                    __fmul_rn(__fmul_rn(val[j][2 * k],     inv_rms), wf.x),
+                    __fmul_rn(__fmul_rn(val[j][2 * k + 1], inv_rms), wf.y));
+            }
+            *reinterpret_cast<uint4*>(y_row + vid * 8) = out_u;
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0) {
+        // Every CTA of this row read row_steps[t] before cluster barrier #1.
+        st_release_gpu_u32(p.row_steps + t, step + 1u);
+    }
+    if constexpr (!kEarlyTrigger) pdl_trigger();
+    cluster_wait_acquire();
+}
+
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+inline cudaError_t set_cluster_attr() {
+    return cudaFuncSetAttribute(
+        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger>,
+        cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+}
+
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
+    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(kClCtas, p.M, 1);
+    cfg.blockDim = dim3(kClThreads, 1, 1);
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[2];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    attr[1].id = cudaLaunchAttributeClusterDimension;
+    attr[1].val.clusterDim.x = kClCtas;
+    attr[1].val.clusterDim.y = 1;
+    attr[1].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 2;
+    return cudaLaunchKernelEx(&cfg, kern, p);
+}
+
+// flags: bit0 fast (4-lane) Sinkhorn, bit1 early PDL trigger.
+inline cudaError_t launch_oneshot_ar_mhc_cluster(
+    const OneshotArMhcParams& p, int world_size, int flags, cudaStream_t stream, int deferred_mode) {
+#define CL_DISPATCH_F(W, D)                                                              \
+    switch (flags & 3) {                                                                 \
+        case 0: return launch_cluster_impl<W, D, false, false>(p, stream);               \
+        case 1: return launch_cluster_impl<W, D, true, false>(p, stream);                \
+        case 2: return launch_cluster_impl<W, D, false, true>(p, stream);                \
+        default: return launch_cluster_impl<W, D, true, true>(p, stream);                \
+    }
+#define CL_DISPATCH_W(W)                                                                 \
+    if (world_size == W) {                                                               \
+        if (deferred_mode == 2) { CL_DISPATCH_F(W, 2) }                                  \
+        else if (deferred_mode == 1) { CL_DISPATCH_F(W, 1) }                             \
+        else { CL_DISPATCH_F(W, 0) }                                                     \
+    }
+    CL_DISPATCH_W(2)
+    CL_DISPATCH_W(4)
+#undef CL_DISPATCH_W
+#undef CL_DISPATCH_F
+    return cudaErrorInvalidValue;
+}
+
+// Sets the non-portable cluster-size attribute on every instantiation (call OUTSIDE graph
+// capture) and returns the max active 16-CTA clusters (0 => the cluster path is unusable).
+template <int W, int D>
+inline cudaError_t set_cluster_attr_wd() {
+    cudaError_t e;
+    if ((e = set_cluster_attr<W, D, false, false>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, true, false>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true>()) != cudaSuccess) return e;
+    return set_cluster_attr<W, D, true, true>();
+}
+
+inline int prepare_cluster_path(int world_size) {
+    cudaError_t e = (world_size == 2)
+        ? ((set_cluster_attr_wd<2, 0>() == cudaSuccess && set_cluster_attr_wd<2, 1>() == cudaSuccess)
+               ? set_cluster_attr_wd<2, 2>() : cudaErrorInvalidValue)
+        : ((set_cluster_attr_wd<4, 0>() == cudaSuccess && set_cluster_attr_wd<4, 1>() == cudaSuccess)
+               ? set_cluster_attr_wd<4, 2>() : cudaErrorInvalidValue);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    auto kern = (world_size == 2) ? oneshot_ar_mhc_cluster_kernel<2, 20, 2, true, false>
+                                  : oneshot_ar_mhc_cluster_kernel<4, 20, 2, true, false>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(kClCtas, 8, 1);
+    cfg.blockDim = dim3(kClThreads, 1, 1);
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = kClCtas;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    int n = 0;
+    if (cudaOccupancyMaxActiveClusters(&n, kern, &cfg) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return n;
+}
+
 }  // namespace oneshot_ar_mhc
