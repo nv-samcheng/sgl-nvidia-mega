@@ -1231,6 +1231,104 @@ def _gemm_plan_over_autotune() -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# R2: PDL weight-preloading GEMVs (common/preload_gemv.py) for chosen BF16 shapes, opt-in.
+# ---------------------------------------------------------------------------
+# SGLANG_NVIDIA_MEGA_PRELOAD_GEMV = comma list of NxK weight shapes (per rank), or a preset
+#   tp4 = KDA o_proj 4096x2048, KDA qkvbfg 6416x4096, MLA o_proj 4096x4096, MLA q_b/wq_b 4096x1536
+#   tp2 = 4096x4096 (KDA o_proj), 12576x4096 (qkvbfg), 4096x8192 (MLA o_proj), 8192x1536, 4096x1536
+# Under CUDA-graph capture (where SGLang would run FlashInfer mm_bf16), bias-free M <= 8 calls on
+# those shapes run preload_gemv (weights fully resident: <= PRELOAD_GEMV_MAX_MB, default 20 MB)
+# or stream_gemv (larger weights; the first STAGES chunks per CTA preload). The weights load into
+# shared memory before griddepcontrol.wait, so the stream hides under the previous kernel ONLY if
+# that kernel triggers launch_dependents early: the AR+mHC cluster kernel with
+# SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1 (wt-ar-mhc), the LMK KDA cluster kernel. Behind kernels that
+# trigger at their end (AR+mHC KERNEL 1, Triton/cuBLAS) it only streams after them like FI does.
+# Numerics: exact BF16 products, FP32 accumulate, fixed order: accumulation order only vs FI (Q2).
+#   SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_MAX_MB   preload (resident) vs stream cut, default 20
+#   SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_KC       stream chunk K (default 2048), _STAGES (default 2)
+PRELOAD_GEMV_ENV = "SGLANG_NVIDIA_MEGA_PRELOAD_GEMV"
+_PRELOAD_PRESETS = {
+    "tp4": "4096x2048,6416x4096,4096x4096,4096x1536",
+    "tp2": "4096x4096,12576x4096,4096x8192,8192x1536,4096x1536",
+}
+_PRELOAD_STATE: dict[str, Any] = {}
+
+
+def _preload_cfg() -> Optional[dict[str, Any]]:
+    cfg = _PRELOAD_STATE.get("cfg")
+    if cfg is not None:
+        return cfg or None
+    raw = os.environ.get(PRELOAD_GEMV_ENV, "").strip().lower()
+    if raw in ("", "0", "false", "no"):
+        _PRELOAD_STATE["cfg"] = {}
+        return None
+    shapes = set()
+    for tok in ",".join(_PRELOAD_PRESETS.get(t.strip(), t.strip()) for t in raw.split(",")).split(","):
+        tok = tok.strip()
+        if "x" in tok:
+            a, b = tok.split("x", 1)
+            shapes.add((int(a), int(b)))
+    cfg = {
+        "shapes": frozenset(shapes),
+        "max_bytes": int(float(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_MAX_MB", "20")) * (1 << 20)),
+        "kc": int(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_KC", "2048")),
+        "stages": int(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_STAGES", "2")),
+        "ready": set(),
+    }
+    _PRELOAD_STATE["cfg"] = cfg
+    if _is_rank0():
+        logger.info("NVIDIA megakernel: GLM-5.3-Flash preload GEMV on: shapes=%s max_mb=%.1f kc=%d stages=%d",
+                    sorted(shapes), cfg["max_bytes"] / (1 << 20), cfg["kc"], cfg["stages"])
+    return cfg
+
+
+def _preload_gemv_bf16(x: torch.Tensor, weight: torch.Tensor, bias, out) -> Optional[torch.Tensor]:
+    cfg = _preload_cfg()
+    if cfg is None or bias is not None or weight.dim() != 2 or x.dim() < 2 or not x.is_contiguous():
+        return None
+    n, k = int(weight.shape[0]), int(weight.shape[1])
+    if int(x.shape[-1]) != k:
+        return None
+    x = x.view(-1, k)
+    if (n, k) not in cfg["shapes"]:
+        return None
+    m = int(x.shape[0])
+    if not 1 <= m <= 8 or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
+        return None
+    if (x.stride(-1) != 1 or x.stride(0) % 8 or x.data_ptr() % 16 or not weight.is_contiguous()
+            or weight.data_ptr() % 16):
+        return None
+    from sgl_nvidia_mega.common import preload_gemv as pg
+
+    resident = n * k * 2 <= cfg["max_bytes"]
+    key = (n, k, resident)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if key not in cfg["ready"]:
+        if capturing:
+            return None  # compile eagerly first (warm-up forwards precede every capture)
+        try:
+            if resident:
+                pg.precompile(k)
+            else:
+                pg._stream_kernel(torch.cuda.current_device(), k, min(cfg["kc"], k), cfg["stages"])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("preload GEMV %dx%d unavailable: %s", n, k, exc)
+            cfg["shapes"] = frozenset(s for s in cfg["shapes"] if s != (n, k))
+            return None
+        cfg["ready"].add(key)
+    if not capturing:
+        return None  # eager calls keep SGLang's own path
+    o = out if out is not None and out.dtype == torch.bfloat16 and tuple(out.shape) == (m, n) \
+        and out.is_contiguous() else None
+    if resident:
+        y = pg.preload_gemv(x, weight, o)
+    else:
+        y = pg.stream_gemv(x, weight, o, kc=cfg["kc"], stages=cfg["stages"])
+    _record_invocation("preload_gemv")
+    return y
+
+
 def _around_bf16_low_m_autotune(
     original,
     x: torch.Tensor,
@@ -1238,6 +1336,12 @@ def _around_bf16_low_m_autotune(
     bias: Optional[torch.Tensor],
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
+    if PRELOAD_GEMV_ENV in os.environ:
+        y = _preload_gemv_bf16(x, weight, bias, out)
+        if y is not None:
+            return y
+    if not _gemm_plan_over_autotune():
+        return original(x, weight, bias, out)
     if (
         "gemm_tgv" in _ACTIVE_SLOTS
         and _GEMM_PLAN is not None
@@ -1554,7 +1658,7 @@ def install_target_hooks(slots: frozenset[str]) -> None:
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
             _around_compute_lm_head,
         )
-        if _gemm_plan_over_autotune():
+        if _gemm_plan_over_autotune() or _preload_cfg() is not None:
             _register_once(
                 "sglang.srt.layers.quantization.unquant._bf16_low_m_autotune",
                 _around_bf16_low_m_autotune,
