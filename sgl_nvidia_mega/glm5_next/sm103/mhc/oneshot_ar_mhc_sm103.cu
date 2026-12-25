@@ -31,6 +31,10 @@ inline int pick_splits_k_oneshot(int M) {
 //                                              the co-resident 16-CTA cluster count, 7 on GB300;
 //                                              bit-identical to KERNEL 1 there; above 8 KERNEL 1
 //                                              uses splits_k 16/8 and the dot partial order differs)
+//   SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M=0  (H35) largest M routed to the multi-row cluster kernel
+//                                              (KERNEL 3R, RPC = ceil(M / co-resident clusters) rows per cluster,
+//                                              2..4) when M is above the RPC=1 limit; 0 = off. Bit-identical to
+//                                              KERNEL 3 run on <= 7-row pieces (not to KERNEL 1 above M = 8).
 // set_ar_mhc_cluster_mode() overrides the env at runtime (benchmarks / A-B in one process).
 struct ClusterMode {
     bool init = false;
@@ -39,6 +43,8 @@ struct ClusterMode {
     int max_m = 8;
     int prepared_ws = 0;  // world size whose instantiations got their cluster attribute
     int max_active = 0;
+    int rpc_max_m = 0;     // H35: multi-row cluster kernel ceiling (0 = off)
+    int max_active_rpc = 0;
 };
 static ClusterMode g_cl;
 
@@ -56,6 +62,13 @@ static void cluster_mode_init() {
     const int early = env_int("SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL", 0);
     g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0);
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
+    g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
+}
+
+static void cluster_prepare(int world_size) {
+    g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
+    g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size);
+    g_cl.prepared_ws = world_size;
 }
 
 struct IpcRingState {
@@ -84,18 +97,26 @@ __global__ void fill_sentinel_u32_kernel(uint32_t* ptr, int64_t n_u32) {
 // bit1 comb_out_raw); consumed (reset to 0) by that launch. Raw comb needs the cluster path.
 static int g_next_comb_flags = 0;
 
-static bool cluster_path_ok(int M, int world_size, bool use_pdl, int64_t splits_k_override) {
+// Rows per cluster for this launch: 1 = KERNEL 3, 2..4 = KERNEL 3R (H35), 0 = not the cluster path.
+static int cluster_rpc(int M, int world_size, bool use_pdl, int64_t splits_k_override) {
     cluster_mode_init();
-    if (!(g_cl.enabled && use_pdl && M <= g_cl.max_m && (splits_k_override <= 0 || splits_k_override == 32))) {
-        return false;
-    }
+    if (!(g_cl.enabled && use_pdl && (splits_k_override <= 0 || splits_k_override == 32))) return 0;
+    if (M > g_cl.max_m && M > g_cl.rpc_max_m) return 0;
     if (g_cl.prepared_ws != world_size) {
         // First use is expected outside graph capture (warmup); prepare is idempotent.
-        g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
-        g_cl.prepared_ws = world_size;
+        cluster_prepare(world_size);
     }
     // One 16-CTA cluster per row: rows beyond the co-resident cluster count would serialize.
-    return g_cl.max_active > 0 && M <= g_cl.max_active;
+    if (M <= g_cl.max_m && g_cl.max_active > 0 && M <= g_cl.max_active) return 1;
+    if (M <= g_cl.rpc_max_m && g_cl.max_active_rpc > 0) {
+        const int rpc = (M + g_cl.max_active_rpc - 1) / g_cl.max_active_rpc;
+        if (rpc >= 2 && rpc <= 4) return rpc;
+    }
+    return 0;
+}
+
+static bool cluster_path_ok(int M, int world_size, bool use_pdl, int64_t splits_k_override) {
+    return cluster_rpc(M, world_size, use_pdl, splits_k_override) > 0;
 }
 
 static cudaError_t dispatch_ar_mhc(
@@ -104,9 +125,14 @@ static cudaError_t dispatch_ar_mhc(
     oneshot_ar_mhc::OneshotArMhcParams p = p_in;
     const int cf = g_next_comb_flags;
     g_next_comb_flags = 0;
-    if (cluster_path_ok(p.M, st.world_size, use_pdl, splits_k_override)) {
+    const int rpc = cluster_rpc(p.M, st.world_size, use_pdl, splits_k_override);
+    if (rpc > 0) {
         p.comb_in_raw = cf & 1;
         p.comb_out_raw = (cf >> 1) & 1;
+        if (rpc > 1) {
+            return oneshot_ar_mhc::launch_oneshot_ar_mhc_cluster_rpc(p, st.world_size, g_cl.flags, rpc, stream,
+                                                                     deferred_mode);
+        }
         return oneshot_ar_mhc::launch_oneshot_ar_mhc_cluster(p, st.world_size, g_cl.flags, stream, deferred_mode);
     }
     TORCH_CHECK(cf == 0, "oneshot_ar_mhc: raw (deferred-Sinkhorn) comb requested but the cluster path is off for M=", p.M);
@@ -138,11 +164,20 @@ std::vector<int64_t> set_ar_mhc_cluster_mode(int64_t enabled, int64_t flags, int
     if (enabled >= 0) g_cl.enabled = static_cast<int>(enabled);
     if (flags >= 0) g_cl.flags = static_cast<int>(flags);
     if (max_m >= 0) g_cl.max_m = static_cast<int>(max_m);
-    if (world_size == 2 || world_size == 4) {
-        g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(static_cast<int>(world_size));
-        g_cl.prepared_ws = static_cast<int>(world_size);
-    }
+    if (world_size == 2 || world_size == 4) cluster_prepare(static_cast<int>(world_size));
     return {g_cl.enabled, g_cl.flags, g_cl.max_m, g_cl.max_active};
+}
+
+// H35: multi-row cluster kernel ceiling (rpc_max_m < 0 leaves it). Returns {rpc_max_m, max_active_rpc}.
+std::vector<int64_t> set_ar_mhc_cluster_rpc(int64_t rpc_max_m) {
+    cluster_mode_init();
+    if (rpc_max_m >= 0) g_cl.rpc_max_m = static_cast<int>(rpc_max_m);
+    return {g_cl.rpc_max_m, g_cl.max_active_rpc};
+}
+
+// H35: rows per cluster the dispatch picks for M (0 = not the cluster path).
+int64_t ar_mhc_cluster_rpc_for(int64_t m, int64_t world_size, bool use_pdl) {
+    return cluster_rpc(static_cast<int>(m), static_cast<int>(world_size), use_pdl, 0);
 }
 
 // opt/ar-mhc phase profiler readout ([64, 32] int64: globaltimer ns 0..15, clock64 16..31 per step & 63).
@@ -527,6 +562,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("ar_mhc_cluster_will_run", &ar_mhc_cluster_will_run, "opt/ar-mhc: (m, world_size, use_pdl) -> cluster path taken");
     m.def("finalize_raw_comb", &finalize_raw_comb, "opt/ar-mhc: raw comb logits -> Sinkhorn comb");
     m.def("get_ar_mhc_prof", &get_ar_mhc_prof, "opt/ar-mhc phase profiler table (needs -DARMHC_PROF)");
+    m.def("set_ar_mhc_cluster_rpc", &set_ar_mhc_cluster_rpc, "H35: (rpc_max_m) -> [rpc_max_m, max_active_rpc]");
+    m.def("ar_mhc_cluster_rpc_for", &ar_mhc_cluster_rpc_for, "H35: (m, world_size, use_pdl) -> rows per cluster");
     m.def("set_ar_mhc_cluster_mode", &set_ar_mhc_cluster_mode,
           "opt/ar-mhc: (enabled, flags, max_m, world_size) -> [enabled, flags, max_m, max_active_clusters]");
     m.def("oneshot_ar_rmsnorm_run", &oneshot_ar_rmsnorm_run, "Fused 1-shot AR + RMSNorm(4096)");

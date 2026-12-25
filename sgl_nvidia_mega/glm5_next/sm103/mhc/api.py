@@ -230,6 +230,11 @@ class OneshotArMhcRuntime:
                         "oneshot_ar_mhc cluster path: enabled=%d flags=%d max_m=%d max_active_clusters=%d",
                         *cl,
                     )
+                    # H35: multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
+                    rp = self.ext.set_ar_mhc_cluster_rpc(-1)
+                    logger.info(
+                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
+                    )
 
         # Static workspace tensors (reused across all layers & CUDA-graph replays).
         self.part_ws = torch.zeros(
