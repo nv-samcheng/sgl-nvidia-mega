@@ -188,16 +188,27 @@ def around_forward_batch_generation(
     original, self, batch, on_publish=None, pp_proxy_tensors=None
 ):
     runner = getattr(self, "step_cuda_graph_runner", None)
-    if runner is not None and not (
-        batch.forward_mode.is_extend() or batch.is_extend_in_batch
-    ):
+    if runner is None or batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        return original(self, batch, on_publish, pp_proxy_tensors)
+    from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
+
+    try:
         self.activate_step_by_batch(batch.seq_lens.shape[0])
         out = runner.try_replay(
             batch, on_publish, self.target_worker.sampling_barrier, pp_proxy_tensors
         )
         if out is not None:
             return out
-    return original(self, batch, on_publish, pp_proxy_tensors)
+        return original(self, batch, on_publish, pp_proxy_tensors)
+    finally:
+        # The prepared-slots flag belongs to this one step. It is not a ScheduleBatch
+        # field, so the scheduler's forward isolation (which restores every field,
+        # including the extend-time mamba_track_mask/indices of a running batch that
+        # started as the prefill batch) does not undo it; left set, the next step
+        # of the same batch object would skip both the host build and SGLang's
+        # in-step prepare_mamba_track_for_verify, and run on the stale extend-time
+        # track mask and indices.
+        batch.__dict__.pop(MAMBA_TRACK_PREPARED_ATTR, None)
 
 
 def after_add_speculative(result, self, state, *args, **kwargs):

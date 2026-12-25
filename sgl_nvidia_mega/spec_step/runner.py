@@ -39,6 +39,7 @@ import copy
 import dataclasses
 import gc
 import logging
+import os
 import time
 from collections import Counter
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
@@ -164,6 +165,12 @@ _FIRST_KEY_MEMORY_ESTIMATE = 256 << 20
 _MEMORY_RETRY_STEPS = 256
 _MAX_WARMUP_KEYS = 1024
 _CAPTURE_STREAM_NAME = "speculative_step_cuda_graph"
+# Every this many decode steps, log the cumulative per-step outcome counts
+# (replayed / probe / warmup / fallback by reason). 0 turns the summary off.
+_STATS_LOG_INTERVAL = int(
+    os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_STATS_INTERVAL", "1000")
+    or 0
+)
 
 # Device tensors of the schedule batch that a decode step reads and that change
 # from step to step. Every CUDA tensor of the draft input and of the sampling
@@ -682,6 +689,9 @@ class EagleStepCudaGraphRunner:
         self._in_worker_call = False
         self._fallbacks: Counter = Counter()
         self._stats = Counter()
+        # Per decode step: what ran it (replayed, probe, warmup, fallback: <reason>).
+        self._outcomes: Counter = Counter()
+        self._step_outcome: Optional[str] = None
         self._sim_host: Optional[torch.Tensor] = None
         self._sim_events: List[Optional[torch.cuda.Event]] = [None] * _SIM_LEN_SLOTS
         self._sim_slot = 0
@@ -838,6 +848,7 @@ class EagleStepCudaGraphRunner:
                 reason,
             )
         self._fallbacks[reason] += 1
+        self._step_outcome = f"fallback: {reason}"
 
     def try_replay(
         self,
@@ -848,8 +859,39 @@ class EagleStepCudaGraphRunner:
     ) -> Optional[GenerationBatchResult]:
         """Run this decode step as one graph. Returns None when the caller must
         run the regular step instead."""
-        if self._in_worker_call or self.disabled_reason is not None:
+        if self._in_worker_call:
             return None
+        if self.disabled_reason is not None:
+            self._count_step("disabled")
+            return None
+        self._step_outcome = None
+        out = self._try_replay(batch, on_publish, grammar_barrier, pp_proxy_tensors)
+        self._count_step(
+            self._step_outcome or ("replayed" if out is not None else "warmup")
+        )
+        return out
+
+    def _count_step(self, outcome: str) -> None:
+        self._outcomes[outcome] += 1
+        steps = sum(self._outcomes.values())
+        if _STATS_LOG_INTERVAL > 0 and steps % _STATS_LOG_INTERVAL == 0:
+            replayed = self._outcomes["replayed"]
+            logger.info(
+                "Speculative step CUDA graph step stats: steps %d, replayed %d "
+                "(%.1f%%), keys %d; %s",
+                steps,
+                replayed,
+                100.0 * replayed / steps,
+                len(self._steps),
+                ", ".join(
+                    f"{name}={count}"
+                    for name, count in sorted(self._outcomes.items())
+                    if name != "replayed"
+                )
+                or "no other outcome",
+            )
+
+    def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
         self._prepare_mamba_track(batch)
         reason = self._ineligible_reason(batch, pp_proxy_tensors)
@@ -952,6 +994,7 @@ class EagleStepCudaGraphRunner:
                 (tuple(t.shape), t.dtype)
                 for t in (result.next_token_ids, result.accept_lens)
             )
+            self._step_outcome = "probe"
         return result
 
     # --------------------------------------------------------------- capture
@@ -1006,6 +1049,7 @@ class EagleStepCudaGraphRunner:
                 else "capture failed on a peer rank"
             )
             self._uncapturable[key] = "capture failed"
+            self._step_outcome = "fallback: capture failed"
             logger.warning(
                 "Speculative step CUDA graph: capture failed for batch size %d; "
                 "this key runs the regular step (%s).",
@@ -1321,6 +1365,7 @@ class EagleStepCudaGraphRunner:
             "per_tensor_input_copies": self._stats["per_tensor_input_copies"],
             "keys": len(self._steps),
             "fallbacks": dict(self._fallbacks),
+            "step_outcomes": dict(self._outcomes),
             "uncapturable_keys": len(self._uncapturable),
             "disabled_reason": self.disabled_reason,
         }
