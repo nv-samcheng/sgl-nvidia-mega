@@ -34,6 +34,10 @@ CHUNKED_VERIFY_SAMPLING = "SGLANG_SPEC_CHUNKED_VERIFY_SAMPLING"
 FUSED_DRAFT_EXTEND_TAIL = "SGLANG_SPEC_FUSED_DRAFT_EXTEND_TAIL"
 # The relay rows (FutureMap): one scatter per stash, row views for one request.
 FUSED_RELAY = "SGLANG_SPEC_FUSED_RELAY"
+# H27: the per-replay simulated acceptance length is written by one kernel launch
+# carrying the value as an argument, instead of a pinned-ring host-to-device copy.
+# Same name as the SGLang-side switch (sglang/srt/speculative/h27_glue.py).
+H27_HOST_INTS = "SGLANG_OPT_H27_HOST_INTS"
 
 ALL = (
     STEP_GRAPH,
