@@ -60,7 +60,10 @@ static void cluster_mode_init() {
     g_cl.enabled = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", 0);
     const int fast = env_int("SGLANG_NVIDIA_MEGA_ARMHC_FAST_SINKHORN", 0);
     const int early = env_int("SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL", 0);
-    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0);
+    // H41: SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL=1 (bit-identical DSMEM push tail) or =2 (SPREAD tail: combine +
+    // RMSNorm spread over the cluster; RMSNorm sum-of-squares order differs, Q2). Default 0 (off). RPC=1 only.
+    const int push = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL", 0);
+    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0);
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }

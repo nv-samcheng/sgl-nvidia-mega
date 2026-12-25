@@ -1206,6 +1206,37 @@ __device__ __forceinline__ void cluster_wait_acquire() {
     asm volatile("barrier.cluster.wait.acquire.aligned;" ::: "memory");
 }
 
+
+// ---- H41: DSMEM push primitives (st.async into a peer CTA's shared memory, completing on its mbarrier).
+__device__ __forceinline__ void mbar_init_cta(uint32_t addr, uint32_t count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr), "r"(count) : "memory");
+}
+__device__ __forceinline__ void fence_mbar_init_cluster() {
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+__device__ __forceinline__ void mbar_arrive_expect_tx(uint32_t addr, uint32_t tx) {
+    asm volatile("mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%0], %1;" ::"r"(addr), "r"(tx) : "memory");
+}
+__device__ __forceinline__ bool mbar_try_wait_cluster(uint32_t addr, uint32_t parity) {
+    uint32_t ok;
+    asm volatile(
+        "{\n .reg .pred p;\n mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], %2;\n"
+        " selp.u32 %0, 1, 0, p;\n}"
+        : "=r"(ok) : "r"(addr), "r"(parity) : "memory");
+    return ok != 0;
+}
+__device__ __forceinline__ void st_async_u4(uint32_t dst, uint4 v, uint32_t mbar) {
+    asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];"
+                 ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(mbar) : "memory");
+}
+__device__ __forceinline__ void st_async_f32(uint32_t dst, float v, uint32_t mbar) {
+    asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"
+                 ::"r"(dst), "r"(__float_as_uint(v)), "r"(mbar) : "memory");
+}
+__device__ __forceinline__ void cluster_arrive_relaxed() {
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+}
+
 // ---- Deferred-Sinkhorn split of sinkhorn_16lane_core (same instruction sequence, two halves).
 // Head: rsqrt, pre, post and the comb logit c of lane (j = l16 >> 2, k = l16 & 3).
 __device__ __forceinline__ float mhc_head_16lane(
@@ -1355,7 +1386,134 @@ __device__ __forceinline__ float sinkhorn_4lane_core(
     return pre;
 }
 
-template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+
+// H41 kTail = 2 (SPREAD) tail, run by every CTA of the row after its partials are pushed. Warp 0 only does
+// work; all threads take part in the final cluster barrier (every CTA stays resident until every CTA has
+// received all of its pushes).
+template <int kWorldSize, int kSinkhornIters, bool kFastSinkhorn, bool kEarlyTrigger>
+__device__ __forceinline__ void oneshot_cluster_spread_tail(
+    const OneshotArMhcParams& p, int t, int cr, int tid, int warp, int lane, uint32_t step,
+    __nv_bfloat16 (*smem_r)[kClSlice], const float* smem_recv_p, float* smem_recv_sq, float* smem_mix,
+    float* smem_pre, float* smem_nsq, uint32_t mbar0, uint32_t mbar1, const uint4* nw) {
+    (void)smem_pre;
+    (void)smem_nsq;
+    if (warp == 0) {
+        {
+            PollDeadline dl;
+            while (!mbar_try_wait_cluster(mbar0, 0u)) {
+                if (dl.expired(p.deadline_ns)) __trap();
+            }
+        }
+        const int ch = (lane < kChannels) ? lane : 0;
+        float sum_v = 0.0f;
+        #pragma unroll
+        for (int sp = 0; sp < 32; ++sp) sum_v = __fadd_rn(sum_v, smem_recv_p[sp * 32 + ch]);
+        smem_mix[lane] = sum_v;
+        __syncwarp();
+        float pre;
+        if (p.comb_out_raw) {
+            float post_v, c_v;
+            pre = mhc_head_16lane(lane & 15, smem_mix, p.hc_scale, p.hc_base, p.rms_eps, p.hc_eps,
+                                  p.hc_post_mult, post_v, c_v);
+            if (cr == 0 && lane < 16) {
+                if (lane < 4) p.next_post[static_cast<int64_t>(t) * 4 + lane] = post_v;
+                p.next_comb[static_cast<int64_t>(t) * 16 + lane] = c_v;
+            }
+        } else if constexpr (kFastSinkhorn) {
+            pre = sinkhorn_4lane_core<kSinkhornIters>(
+                lane & 3, smem_mix, p.hc_scale, p.hc_base, t, (cr == 0) && (lane < 4), p.next_post, p.next_comb,
+                p.rms_eps, p.hc_eps, p.hc_post_mult);
+        } else {
+            pre = sinkhorn_16lane_core<kSinkhornIters>(
+                lane & 15, smem_mix, p.hc_scale, p.hc_base, t, (cr == 0) && (lane < 16), p.next_post, p.next_comb,
+                p.rms_eps, p.hc_eps, p.hc_post_mult);
+        }
+        const float p0 = __shfl_sync(0xffffffffu, pre, 0);
+        const float p1 = __shfl_sync(0xffffffffu, pre, 1);
+        const float p2 = __shfl_sync(0xffffffffu, pre, 2);
+        const float p3 = __shfl_sync(0xffffffffu, pre, 3);
+
+        // Combine of this CTA's own 256 elements (lane -> 8 elements), same per-element ops as KERNEL 3.
+        const uint4 u0 = *reinterpret_cast<const uint4*>(&smem_r[0][lane * 8]);
+        const uint4 u1 = *reinterpret_cast<const uint4*>(&smem_r[1][lane * 8]);
+        const uint4 u2 = *reinterpret_cast<const uint4*>(&smem_r[2][lane * 8]);
+        const uint4 u3 = *reinterpret_cast<const uint4*>(&smem_r[3][lane * 8]);
+        const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&u0);
+        const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&u1);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&u2);
+        const __nv_bfloat162* b3 = reinterpret_cast<const __nv_bfloat162*>(&u3);
+        float val[8];
+        float sum_sq = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 f0 = __bfloat1622float2(b0[k]);
+            const float2 f1 = __bfloat1622float2(b1[k]);
+            const float2 f2 = __bfloat1622float2(b2[k]);
+            const float2 f3 = __bfloat1622float2(b3[k]);
+            float cx = __fmaf_rn(p3, f3.x, __fmaf_rn(p2, f2.x, __fmaf_rn(p1, f1.x, __fmul_rn(p0, f0.x))));
+            float cy = __fmaf_rn(p3, f3.y, __fmaf_rn(p2, f2.y, __fmaf_rn(p1, f1.y, __fmul_rn(p0, f0.y))));
+            const float2 crr = __bfloat1622float2(__floats2bfloat162_rn(cx, cy));
+            val[2 * k] = crr.x;
+            val[2 * k + 1] = crr.y;
+            sum_sq = __fmaf_rn(crr.x, crr.x, sum_sq);
+            sum_sq = __fmaf_rn(crr.y, crr.y, sum_sq);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            sum_sq = __fadd_rn(sum_sq, __shfl_xor_sync(0xffffffffu, sum_sq, off));
+        }
+        if (lane < 16) {
+            const uint32_t dst = static_cast<uint32_t>(lane);
+            st_async_f32(mapa_shared_cluster(smem_addr_u32(&smem_recv_sq[cr]), dst), sum_sq,
+                         mapa_shared_cluster(mbar1, dst));
+        }
+        {
+            PollDeadline dl;
+            while (!mbar_try_wait_cluster(mbar1, 0u)) {
+                if (dl.expired(p.deadline_ns)) __trap();
+            }
+        }
+        float total = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < 16; ++q) total = __fadd_rn(total, smem_recv_sq[q]);
+        float mean, inv_rms;
+        asm("div.full.f32 %0, %1, %2;" : "=f"(mean) : "f"(total), "f"(4096.0f));
+        asm("add.f32 %0, %1, %2;" : "=f"(mean) : "f"(mean), "f"(p.norm_eps));
+        asm("rsqrt.approx.ftz.f32 %0, %1;" : "=f"(inv_rms) : "f"(mean));
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&nw[0]);
+        uint4 out_u;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 wf = __bfloat1622float2(wp[k]);
+            op[k] = __floats2bfloat162_rn(__fmul_rn(__fmul_rn(val[2 * k], inv_rms), wf.x),
+                                          __fmul_rn(__fmul_rn(val[2 * k + 1], inv_rms), wf.y));
+        }
+        *reinterpret_cast<uint4*>(p.x_normed + static_cast<int64_t>(t) * kHidden + cr * kClSlice + lane * 8) = out_u;
+        __syncwarp();
+        if (cr == 0 && lane == 0) {
+            // mbar1 complete => every CTA of this row read row_steps[t] before pushing its sum of squares.
+            st_release_gpu_u32(p.row_steps + t, step + 1u);
+        }
+    }
+    __syncthreads();
+    if constexpr (!kEarlyTrigger) pdl_trigger();
+    cluster_arrive_release();
+    cluster_wait_acquire();
+}
+
+// H41 kTail: 0 = KERNEL 3 as before (cluster barrier #1, CTA 0 pulls partials + R_new over DSMEM);
+//            1 = PUSH (bit-identical): every CTA st.async-pushes its R_new slice (warp 0, as soon as it is
+//                computed) and its dot/sq partials into CTA 0's shared memory on one mbarrier; CTA 0 waits on
+//                that mbarrier instead of cluster barrier #1 and reads everything locally. Same values, same
+//                summation order, same thread mapping on CTA 0's tail.
+//            2 = SPREAD (accumulation order only, Q2): partials pushed to all 16 CTAs; every CTA computes the
+//                mix sum + head (identical instructions), the combine of its own 256 elements, a local sum of
+//                squares (lane-sequential over 8 elements, then a 32-lane butterfly) pushed to all CTAs and
+//                summed in CTA order 0..15; every CTA normalizes and stores its own 256 outputs. Only the
+//                RMSNorm sum-of-squares order differs from KERNEL 3 (it is 1 ulp-level in inv_rms).
+template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger,
+          int kTail = 0>
 __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
     static_assert(kWorldSize == 2 || kWorldSize == 4);
@@ -1374,8 +1532,34 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     __shared__ float smem_pre[4];
     __shared__ float smem_nsq[4];
     __shared__ float smem_comb[16];
+    // H41 push buffers (kTail 1: R_new of all 16 CTAs [owner][stream][lane] + partials [cr][sub][ch] on CTA 0;
+    // kTail 2: partials on every CTA + 16 sum-of-squares partials).
+    constexpr int kRecvR = (kTail == 1) ? kClCtas * 4 * 32 : 1;
+    constexpr int kRecvP = (kTail >= 1) ? kClCtas * kClSub * 32 : 1;
+    __shared__ __align__(16) uint4 smem_recv_r[kRecvR];
+    __shared__ __align__(16) float smem_recv_p[kRecvP];
+    __shared__ __align__(16) float smem_recv_sq[16];
+    __shared__ __align__(8) unsigned long long smem_mbar[2];
     ARMHC_PROF_DECL(t == 0 && cr == 0 && tid == 0);
     ARMHC_TS(0);
+    // CTA 0 (kTail 1) or every CTA (kTail 2) expects: 16 x (R_new 2048 B [kTail 1] + 50 partials x 4 B);
+    // kTail 2 also 16 x 4 B of sum of squares on mbar[1].
+    constexpr uint32_t kTxPart = static_cast<uint32_t>(kClCtas * (kClSub * kChannels) * 4);
+    constexpr uint32_t kTx0 = (kTail == 1) ? static_cast<uint32_t>(kClCtas * 4 * 32 * 16) + kTxPart : kTxPart;
+    const uint32_t mbar0 = smem_addr_u32(&smem_mbar[0]);
+    const uint32_t mbar1 = smem_addr_u32(&smem_mbar[1]);
+    if constexpr (kTail >= 1) {
+        if (tid == 0 && (kTail == 2 || cr == 0)) {
+            mbar_init_cta(mbar0, 1);
+            mbar_init_cta(mbar1, 1);
+            fence_mbar_init_cluster();
+            mbar_arrive_expect_tx(mbar0, kTx0);
+            if constexpr (kTail == 2) mbar_arrive_expect_tx(mbar1, static_cast<uint32_t>(kClCtas * 4));
+        }
+        __syncwarp();
+        // Phase A: the mbarrier init/expect is visible cluster-wide before any peer pushes (waited after PDL).
+        cluster_arrive_release();
+    }
 
     // ---- Prologue (before PDL wait): ALL static weights this CTA needs.
     const float* fn[6];
@@ -1388,7 +1572,9 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
     }
     uint4 nw[4];
-    if (cr == 0 && tid < 128) {
+    if constexpr (kTail == 2) {
+        if (tid < 32) nw[0] = reinterpret_cast<const uint4*>(p.norm_weight)[cr * 32 + tid];
+    } else if (cr == 0 && tid < 128) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) nw[j] = reinterpret_cast<const uint4*>(p.norm_weight)[tid + j * 128];
     }
@@ -1396,6 +1582,11 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     pdl_wait();
     ARMHC_TS(1);
     if constexpr (kEarlyTrigger) pdl_trigger();
+    if constexpr (kTail >= 1) cluster_wait_acquire();
+    // Push targets: CTA 0's buffers (kTail 1). kTail 2 maps per destination below.
+    const uint32_t recv_r0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_r[0]), 0u) : 0u;
+    const uint32_t recv_p0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_p[0]), 0u) : 0u;
+    const uint32_t mbar0_c0 = (kTail == 1) ? mapa_shared_cluster(mbar0, 0u) : 0u;
 
     const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
     const uint32_t slot = step & 3u;
@@ -1615,6 +1806,9 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             }
             *reinterpret_cast<uint4*>(r_out_row + c * kHidden + h_off) = out_u;
             *reinterpret_cast<uint4*>(&smem_r[c][lane * 8]) = out_u;
+            if constexpr (kTail == 1) {
+                st_async_u4(recv_r0 + static_cast<uint32_t>(((cr * 4 + c) * 32 + lane) * 16), out_u, mbar0_c0);
+            }
         }
 
         // KERNEL 1 reduced 32 lanes of which 16..31 held +0.0 (xor 16 is an exact no-op for
@@ -1625,6 +1819,18 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         }
         // KERNEL 1: (sq_w0 + 0) + (0 + 0) == sq_w0.
         if ((lane & 15) == 0) smem_part[lane >> 4][24] = sq_local;
+        if constexpr (kTail == 1) {
+            if ((lane & 15) == 0) {
+                st_async_f32(recv_p0 + static_cast<uint32_t>(((cr * kClSub + (lane >> 4)) * 32 + 24) * 4), sq_local,
+                             mbar0_c0);
+            }
+        } else if constexpr (kTail == 2) {
+            // lanes 0..15 push slice 0's sq to CTA lane, lanes 16..31 slice 1's to CTA lane - 16.
+            const float sq_sub = __shfl_sync(0xffffffffu, sq_local, lane & 16);
+            const uint32_t dst = static_cast<uint32_t>(lane & 15);
+            st_async_f32(mapa_shared_cluster(smem_addr_u32(&smem_recv_p[(cr * kClSub + (lane >> 4)) * 32 + 24]), dst),
+                         sq_sub, mapa_shared_cluster(mbar0, dst));
+        }
         ARMHC_TS(4);
     }
     __syncthreads();
@@ -1653,6 +1859,51 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             acc[c] = __fadd_rn(acc[c], __shfl_xor_sync(0xffffffffu, acc[c], off));
         }
     }
+    if constexpr (kTail == 1) {
+        // Lane c < 6 pushes channel wq + 4c of slice (cr, sub) to CTA 0 (all lanes hold the butterfly total).
+        float pv = acc[0];
+        #pragma unroll
+        for (int c = 1; c < 6; ++c) pv = (lane == c) ? acc[c] : pv;
+        if (lane < 6) {
+            st_async_f32(recv_p0 + static_cast<uint32_t>(((cr * kClSub + sub) * 32 + wq + lane * 4) * 4), pv,
+                         mbar0_c0);
+        }
+    } else if constexpr (kTail == 2) {
+        // 6 channels x 16 destinations = 96 pushes per warp, 3 per lane: lane -> (dst = lane & 15, c in half).
+        const uint32_t dst = static_cast<uint32_t>(lane & 15);
+        const uint32_t pbase = mapa_shared_cluster(smem_addr_u32(&smem_recv_p[(cr * kClSub + sub) * 32 + wq]), dst);
+        const uint32_t mb = mapa_shared_cluster(mbar0, dst);
+        #pragma unroll
+        for (int q = 0; q < 3; ++q) {
+            const int c = (lane >> 4) * 3 + q;
+            const float v = (c == 0) ? acc[0] : (c == 1) ? acc[1] : (c == 2) ? acc[2]
+                          : (c == 3) ? acc[3] : (c == 4) ? acc[4] : acc[5];
+            st_async_f32(pbase + static_cast<uint32_t>(c * 4 * 4), v, mb);
+        }
+    }
+    if constexpr (kTail == 2) {
+        oneshot_cluster_spread_tail<kWorldSize, kSinkhornIters, kFastSinkhorn, kEarlyTrigger>(
+            p, t, cr, tid, warp, lane, step, smem_r, smem_recv_p, smem_recv_sq, smem_mix, smem_pre, smem_nsq,
+            mbar0, mbar1, nw);
+        return;
+    }
+    if constexpr (kTail == 1) {
+        ARMHC_TS(6);
+        if (cr != 0) {
+            // Phase B: stay resident until CTA 0 has received every push.
+            cluster_arrive_release();
+            cluster_wait_acquire();
+            return;
+        }
+        {
+            PollDeadline dl;
+            while (!mbar_try_wait_cluster(mbar0, 0u)) {
+                if (dl.expired(p.deadline_ns)) __trap();
+            }
+        }
+        ARMHC_TS(7);
+        cluster_arrive_relaxed();  // phase B: peers may exit (CTA 0 waits for it at its end)
+    } else {
     if (lane == 0) {
         #pragma unroll
         for (int c = 0; c < 6; ++c) smem_part[sub][wq + c * 4] = acc[c];
@@ -1669,8 +1920,9 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         cluster_wait_acquire();
         return;
     }
+    }
 
-    // ---- Phase 2 (CTA 0 only): KERNEL 1's last-CTA tail, fed from DSMEM.
+    // ---- Phase 2 (CTA 0 only): KERNEL 1's last-CTA tail, fed from DSMEM (kTail 1: from local pushes).
     const uint32_t part_addr = smem_addr_u32(&smem_part[0][0]);
     const uint32_t r_addr = smem_addr_u32(&smem_r[0][0]);
     uint4 r0[4], r1[4], r2[4], r3[4];
@@ -1679,8 +1931,12 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
         float v[32];
         #pragma unroll
         for (int sp = 0; sp < 32; ++sp) {
-            v[sp] = ld_dsmem_f32(mapa_shared_cluster(
-                part_addr + static_cast<uint32_t>(((sp & 1) * 32 + ch) * 4), static_cast<uint32_t>(sp >> 1)));
+            if constexpr (kTail == 1) {
+                v[sp] = smem_recv_p[sp * 32 + ch];
+            } else {
+                v[sp] = ld_dsmem_f32(mapa_shared_cluster(
+                    part_addr + static_cast<uint32_t>(((sp & 1) * 32 + ch) * 4), static_cast<uint32_t>(sp >> 1)));
+            }
         }
         float sum_v = 0.0f;
         #pragma unroll
@@ -1695,11 +1951,19 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             const int vid = tid + j * 128;
             const uint32_t owner = static_cast<uint32_t>(vid >> 5);          // (vid * 8) / 256
             const uint32_t loc_b = static_cast<uint32_t>((vid & 31) * 16);    // byte offset in a stream row
-            const uint32_t base = mapa_shared_cluster(r_addr, owner);
-            r0[j] = ld_dsmem_u4(base + 0 * kClSlice * 2 + loc_b);
-            r1[j] = ld_dsmem_u4(base + 1 * kClSlice * 2 + loc_b);
-            r2[j] = ld_dsmem_u4(base + 2 * kClSlice * 2 + loc_b);
-            r3[j] = ld_dsmem_u4(base + 3 * kClSlice * 2 + loc_b);
+            if constexpr (kTail == 1) {
+                const int rb = static_cast<int>(owner) * 4 * 32 + (vid & 31);
+                r0[j] = smem_recv_r[rb + 0 * 32];
+                r1[j] = smem_recv_r[rb + 1 * 32];
+                r2[j] = smem_recv_r[rb + 2 * 32];
+                r3[j] = smem_recv_r[rb + 3 * 32];
+            } else {
+                const uint32_t base = mapa_shared_cluster(r_addr, owner);
+                r0[j] = ld_dsmem_u4(base + 0 * kClSlice * 2 + loc_b);
+                r1[j] = ld_dsmem_u4(base + 1 * kClSlice * 2 + loc_b);
+                r2[j] = ld_dsmem_u4(base + 2 * kClSlice * 2 + loc_b);
+                r3[j] = ld_dsmem_u4(base + 3 * kClSlice * 2 + loc_b);
+            }
         }
     }
     if (warp == 0) {
@@ -1753,9 +2017,9 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
             }
         }
     }
-    // All DSMEM values are consumed: release the other 15 CTAs.
+    // All DSMEM values are consumed: release the other 15 CTAs (kTail 1 released them after its mbarrier).
     ARMHC_TS(11);
-    cluster_arrive_release();
+    if constexpr (kTail == 0) cluster_arrive_release();
 
     if (tid < 128) {
         #pragma unroll
@@ -1804,16 +2068,16 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     cluster_wait_acquire();
 }
 
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0>
 inline cudaError_t set_cluster_attr() {
     return cudaFuncSetAttribute(
-        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger>,
+        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail>,
         cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
 }
 
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger>
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0>
 inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
-    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger>;
+    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail>;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(kClCtas, p.M, 1);
     cfg.blockDim = dim3(kClThreads, 1, 1);
@@ -1831,10 +2095,20 @@ inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t
     return cudaLaunchKernelEx(&cfg, kern, p);
 }
 
-// flags: bit0 fast (4-lane) Sinkhorn, bit1 early PDL trigger.
+// flags: bit0 fast (4-lane) Sinkhorn, bit1 early PDL trigger, bit2 H41 PUSH tail (kTail 1, bit-identical),
+// bit3 H41 SPREAD tail (kTail 2, sum-of-squares order). The H41 tails always run the 16-lane Sinkhorn
+// (bit-identical to the 4-lane one).
 inline cudaError_t launch_oneshot_ar_mhc_cluster(
     const OneshotArMhcParams& p, int world_size, int flags, cudaStream_t stream, int deferred_mode) {
 #define CL_DISPATCH_F(W, D)                                                              \
+    if (flags & 8) {                                                                     \
+        return (flags & 2) ? launch_cluster_impl<W, D, false, true, 2>(p, stream)        \
+                           : launch_cluster_impl<W, D, false, false, 2>(p, stream);      \
+    }                                                                                    \
+    if (flags & 4) {                                                                     \
+        return (flags & 2) ? launch_cluster_impl<W, D, false, true, 1>(p, stream)        \
+                           : launch_cluster_impl<W, D, false, false, 1>(p, stream);      \
+    }                                                                                    \
     switch (flags & 3) {                                                                 \
         case 0: return launch_cluster_impl<W, D, false, false>(p, stream);               \
         case 1: return launch_cluster_impl<W, D, true, false>(p, stream);                \
@@ -1862,6 +2136,10 @@ inline cudaError_t set_cluster_attr_wd() {
     if ((e = set_cluster_attr<W, D, false, false>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, true, false>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, true>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, false, 1>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true, 1>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, false, 2>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true, 2>()) != cudaSuccess) return e;
     return set_cluster_attr<W, D, true, true>();
 }
 
