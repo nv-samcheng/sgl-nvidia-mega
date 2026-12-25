@@ -45,6 +45,9 @@ SGLANG_READS = {
     ),
     "srt/managers/tp_worker.py": ("sampling_barrier",),
     "srt/speculative/eagle_utils.py": ("_tree_accept",),
+    "srt/speculative/eagle_worker_common.py": (
+        "accept_draft_tree(post_verify_graphs, simulated_acc_len_rng)",
+    ),
     "srt/speculative/spec_utils.py": (
         "generate_simulated_accept_index",
         "SIMULATE_ACC_LEN",
@@ -161,6 +164,88 @@ def _ensure_simulated_acc_len_rng(worker) -> None:
         "Simulated acceptance draws from the dedicated server-seeded generator "
         "(EAGLE post-verify graphs off)."
     )
+
+
+class _DeviceSimLen:
+    """``EaglePostVerifyGraphs.eager_simulated_accept_length`` for a worker whose
+    post-verify graphs are off (STEP_GRAPH_CHAIN_VERIFY). ``accept_draft_tree`` then
+    hands ``eagle_sample`` the forced length on the device, so the verify takes the
+    fused chain acceptance (and chain top-p sampling) that the stock worker takes with
+    those graphs on, instead of drawing the length on the host and leaving the chain.
+
+    The draw is the host-length path's: ``sample_simulated_acc_len`` with the same
+    arguments and generator, once per verify. Eager rounds stage it through a pinned
+    4-slot ring (an event per slot, as the post-verify graphs do); inside the step-graph
+    capture the runner's handler returns the graph's device input instead, which every
+    replay refills from the same draw (``_load_simulated_accept_len``)."""
+
+    _SLOTS = 4
+
+    def __init__(self, rng):
+        self._rng = rng
+        self._host = None
+        self._done = [None] * self._SLOTS
+        self._turn = 0
+
+    def eager_simulated_accept_length(self, *, max_tree_depth, device):
+        from sglang.srt.speculative.spec_utils import (
+            SIMULATE_ACC_LEN,
+            SIMULATE_ACC_METHOD,
+            sample_simulated_acc_len,
+        )
+
+        from sgl_nvidia_mega.spec_step.child_graph_capture import _current_capture_var
+
+        if SIMULATE_ACC_LEN <= 0:
+            return None
+        capture = _current_capture_var.get()
+        if capture is not None:
+            handler = capture.overrides.get("spec_simulated_accept_length")
+            if handler is not None:
+                return handler(
+                    SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_tree_depth, self._rng
+                )
+        if self._host is None:
+            self._host = [
+                torch.zeros((1,), dtype=torch.int64, pin_memory=True)
+                for _ in range(self._SLOTS)
+            ]
+        turn = self._turn
+        self._turn = (turn + 1) % self._SLOTS
+        done = self._done[turn]
+        if done is not None and not done.query():
+            done.synchronize()
+        host = self._host[turn]
+        host[0] = sample_simulated_acc_len(
+            SIMULATE_ACC_LEN, SIMULATE_ACC_METHOD, max_tree_depth, generator=self._rng
+        )
+        staged = host.to(device, non_blocking=True)
+        if done is None:
+            done = self._done[turn] = torch.cuda.Event()
+        done.record()
+        return staged
+
+
+# one provider per forced-length generator (None = the global CPU RNG)
+_DEVICE_SIM_LEN: dict = {}
+
+
+def around_accept_draft_tree(original, *args, **kwargs):
+    if kwargs.get("post_verify_graphs") is None:
+        from sglang.srt.speculative import spec_utils
+
+        if spec_utils.SIMULATE_ACC_LEN > 0:
+            rng = kwargs.get("simulated_acc_len_rng")
+            entry = _DEVICE_SIM_LEN.get(id(rng))
+            if entry is None or entry[0] is not rng:
+                entry = _DEVICE_SIM_LEN[id(rng)] = (rng, _DeviceSimLen(rng))
+                logger.info(
+                    "%s: the verify stages the forced acceptance length on the device "
+                    "(fused chain acceptance; post-verify graphs off).",
+                    switches.STEP_GRAPH_CHAIN_VERIFY,
+                )
+            kwargs["post_verify_graphs"] = entry[1]
+    return original(*args, **kwargs)
 
 
 def after_init_cuda_graphs(result, self, *args, **kwargs):
@@ -453,6 +538,16 @@ def hooks():
                 "AROUND",
                 around_override("spec_simulated_accept_index"),
             ),
+        ]
+        if switches.enabled(switches.STEP_GRAPH_CHAIN_VERIFY):
+            out.append(
+                (
+                    "sglang.srt.speculative.eagle_worker_common.accept_draft_tree",
+                    "AROUND",
+                    around_accept_draft_tree,
+                )
+            )
+        out += [
             (
                 f"{_SPEC_UTILS}.prepare_mamba_track_for_verify",
                 "AROUND",

@@ -1126,7 +1126,12 @@ class EagleStepCudaGraphRunner:
         overrides = {
             "spec_simulated_accept_index": self._simulated_accept_override(
                 sim_accept_len, draw_args
-            )
+            ),
+            # STEP_GRAPH_CHAIN_VERIFY: the verify asks for the length on the device
+            # (hooks._DeviceSimLen) instead of applying it on the host path.
+            "spec_simulated_accept_length": self._simulated_accept_length_override(
+                sim_accept_len, draw_args
+            ),
         }
 
         grammar = _GrammarStep(self) if batch.has_grammar else None
@@ -1243,6 +1248,17 @@ class EagleStepCudaGraphRunner:
             )
 
         return generate_simulated_accept_index
+
+    @staticmethod
+    def _simulated_accept_length_override(sim_accept_len, draw_args):
+        def simulated_accept_length(simulate_acc_len, simulate_acc_method, max_len, generator):
+            # Same draw arguments as the host-length override; the int64 [1] view the
+            # fused chain reads is computed inside the graph from the int32 input.
+            assert simulate_acc_len > 0.0
+            draw_args.append((simulate_acc_len, simulate_acc_method, max_len, generator))
+            return sim_accept_len.to(torch.int64)
+
+        return simulated_accept_length
 
     # ---------------------------------------------------------------- replay
 

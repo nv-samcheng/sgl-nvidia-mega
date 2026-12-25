@@ -14,6 +14,13 @@ import os
 # One CUDA graph per EAGLE v2 decode step (SGLang's tree:
 # --enable-speculative-step-cuda-graph), reusing the per-stage CUDA graphs.
 STEP_GRAPH = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH"
+# Simulated acceptance (benchmarking) with the post-verify graphs off (as the step graph
+# needs them): stage the forced length on the device for the eager verify and the step
+# graph alike, as those graphs do, so the verify keeps SGLang's fused chain acceptance and
+# chain top-p sampling instead of the host-length reference path (top-p renorm, tree
+# sampling kernel and a TP broadcast). Same forced-length stream (one draw per verify,
+# same generator); real-acceptance runs are unchanged.
+STEP_GRAPH_CHAIN_VERIFY = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_CHAIN_VERIFY"
 # Copy the step's live inputs into the graph's static buffers in one launch.
 STEP_GRAPH_FUSED_INPUT_COPY = "SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY"
 # predict / accept_index / num_correct_drafts as views of one buffer: one rank-0
@@ -31,6 +38,7 @@ FUSED_RELAY = "SGLANG_SPEC_FUSED_RELAY"
 ALL = (
     STEP_GRAPH,
     STEP_GRAPH_FUSED_INPUT_COPY,
+    STEP_GRAPH_CHAIN_VERIFY,
     PACKED_VERIFY_BROADCAST,
     LEAN_SAMPLED_VERIFY,
     CHUNKED_VERIFY_SAMPLING,
