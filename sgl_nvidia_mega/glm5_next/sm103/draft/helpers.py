@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import Any, Optional
 
 import torch
@@ -34,6 +35,9 @@ SGLANG_READS = {
 }
 
 logger = logging.getLogger(__name__)
+
+# H37: SGLANG_NVIDIA_MEGA_EH_FI=1 runs the row-parallel eh_proj partial on FlashInfer mm_bf16 instead of TGV.
+_EH_FI = os.environ.get("SGLANG_NVIDIA_MEGA_EH_FI", "0") not in ("", "0")
 
 
 # ---------------------------------------------------------------------------
@@ -160,6 +164,7 @@ class RowParallelEhProjModule(torch.nn.Module):
             orig_weight[:, self.col_start : self.col_end].contiguous(),
             requires_grad=False,
         )
+        self._fi_tuned: set = set()
 
     def forward_partial(self, eh_input: torch.Tensor) -> torch.Tensor:
         x_shard = eh_input[:, self.col_start : self.col_end].contiguous()
@@ -170,6 +175,8 @@ class RowParallelEhProjModule(torch.nn.Module):
             and x_shard.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
         ):
+            if _EH_FI:
+                return self._forward_partial_fi(x_shard, m)
             from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
                 cutedsl_bf16_gemm,
                 use_cutedsl_bf16_gemm,
@@ -178,6 +185,26 @@ class RowParallelEhProjModule(torch.nn.Module):
             if use_cutedsl_bf16_gemm(m, n, k):
                 return cutedsl_bf16_gemm(x_shard, self.weight)
         return F.linear(x_shard, self.weight)
+
+    def _forward_partial_fi(self, x_shard: torch.Tensor, m: int) -> torch.Tensor:
+        """H37: FlashInfer mm_bf16 (cute-dsl, PDL) for the K-shard GEMV; kbench (H36) -1.9 us at TP2 M=1,
+        -0.6 at TP4 vs TGV. Same products and fp32 accumulation, another summation order. Autotuned once per
+        M on the first eager call (warmup precedes CUDA-graph capture)."""
+        from flashinfer.gemm import mm_bf16
+
+        out = torch.empty(
+            (m, self.weight.shape[0]), dtype=torch.bfloat16, device=x_shard.device
+        )
+        if m not in self._fi_tuned and not torch.cuda.is_current_stream_capturing():
+            try:
+                from flashinfer.autotuner import autotune
+            except ImportError:  # pragma: no cover
+                from flashinfer import autotune
+            with autotune(True):
+                mm_bf16(x_shard, self.weight.T, None, pdl=True, out=out, backend="cute-dsl")
+            self._fi_tuned.add(m)
+        mm_bf16(x_shard, self.weight.T, None, pdl=True, out=out, backend="cute-dsl")
+        return out
 
     def forward(self, eh_input: torch.Tensor) -> torch.Tensor:
         from sglang.srt.distributed.communication_op import (
