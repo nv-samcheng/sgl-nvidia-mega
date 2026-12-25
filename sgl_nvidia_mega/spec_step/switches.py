@@ -21,6 +21,8 @@ STEP_GRAPH = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH"
 # sampling kernel and a TP broadcast). Same forced-length stream (one draw per verify,
 # same generator); real-acceptance runs are unchanged.
 STEP_GRAPH_CHAIN_VERIFY = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_CHAIN_VERIFY"
+# Allow the step graph on a PD decode worker (disaggregation_mode decode).
+STEP_GRAPH_PD_DECODE = "SGLANG_NVIDIA_MEGA_SPEC_STEP_GRAPH_PD"
 # Copy the step's live inputs into the graph's static buffers in one launch.
 STEP_GRAPH_FUSED_INPUT_COPY = "SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY"
 # predict / accept_index / num_correct_drafts as views of one buffer: one rank-0

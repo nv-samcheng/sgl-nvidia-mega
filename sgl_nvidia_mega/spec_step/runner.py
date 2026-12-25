@@ -321,7 +321,18 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
         ("enable_single_batch_overlap", cfg.enable_single_batch_overlap),
         ("enable_pdmux", getattr(server_args, "enable_pdmux", False)),  # absent in the image's sglang (5c6826e)
         ("enable_lora", cfg.enable_lora or cfg.lora_paths),
-        ("disaggregation_mode", cfg.disaggregation_mode != "null"),
+        # PD decode admits transferred requests as plain decode rows (KV already in
+        # pool slots, the first draft round from SGLang's draft input); prebuilt and
+        # extend batches fall back per step, and the per-step eligibility checks, key
+        # and probe guard the rest. Opt-in: SGLANG_NVIDIA_MEGA_SPEC_STEP_GRAPH_PD=1.
+        (
+            "disaggregation_mode",
+            cfg.disaggregation_mode != "null"
+            and not (
+                cfg.disaggregation_mode == "decode"
+                and switches.enabled(switches.STEP_GRAPH_PD_DECODE)
+            ),
+        ),
         ("enable_hisparse", cfg.enable_hisparse),
         ("enable_memory_saver", cfg.enable_memory_saver),
         ("debug_cuda_graph", cfg.debug_cuda_graph),
