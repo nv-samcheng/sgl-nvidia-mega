@@ -381,6 +381,33 @@ def around_prepare_mamba_track_for_verify(original, batch, *args, **kwargs):
 
 # ------------------------------------------------------------- registration
 
+# Switches whose hooks replace SGLang code with copies written for a different SGLang
+# tree than the image's (sglang 5c6826e): the lifted _tree_accept lacks has_grammar,
+# the lifted _draft_extend_for_decode takes kv_loc_plan where the image passes
+# iteration_ids, and the fused relay's stash skips the image's deferred-relay flush,
+# published-bonus reuse and dtype casts. Serving them here would crash or change
+# results, so they are refused (logged) and SGLang runs its own code.
+_IMAGE_INCOMPATIBLE = (
+    switches.PACKED_VERIFY_BROADCAST,
+    switches.LEAN_SAMPLED_VERIFY,
+    switches.CHUNKED_VERIFY_SAMPLING,
+    switches.FUSED_DRAFT_EXTEND_TAIL,
+    switches.FUSED_RELAY,
+)
+
+
+def _enabled(name: str) -> bool:
+    if not switches.enabled(name):
+        return False
+    if name in _IMAGE_INCOMPATIBLE:
+        logger.warning(
+            "%s is not supported on this SGLang (its hooks were written for another "
+            "tree); ignored.",
+            name,
+        )
+        return False
+    return True
+
 
 def hooks():
     """(target, kind, hook) for the switches that are on."""
@@ -431,7 +458,7 @@ def hooks():
                 around_override("spec_grammar_vocab_mask"),
             ),
         ]
-    if switches.enabled(switches.FUSED_RELAY):
+    if _enabled(switches.FUSED_RELAY):
         out += [
             (
                 f"{_FUTURE_MAP}._resolve_spec_extras",
@@ -441,12 +468,14 @@ def hooks():
             (f"{_FUTURE_MAP}.stash", "AROUND", around_stash),
         ]
     if any(
-        switches.enabled(name)
-        for name in (
-            switches.PACKED_VERIFY_BROADCAST,
-            switches.LEAN_SAMPLED_VERIFY,
-            switches.CHUNKED_VERIFY_SAMPLING,
-        )
+        [
+            _enabled(name)
+            for name in (
+                switches.PACKED_VERIFY_BROADCAST,
+                switches.LEAN_SAMPLED_VERIFY,
+                switches.CHUNKED_VERIFY_SAMPLING,
+            )
+        ]
     ):
         out += [
             (
@@ -460,7 +489,7 @@ def hooks():
                 _sampling,
             ),
         ]
-    if switches.enabled(switches.FUSED_DRAFT_EXTEND_TAIL):
+    if _enabled(switches.FUSED_DRAFT_EXTEND_TAIL):
         out.append(
             (
                 f"{_DRAFT_WORKER}._draft_extend_for_decode",
@@ -480,5 +509,9 @@ def register() -> None:
     if installed:
         logger.info(
             "sgl-nvidia-mega: speculative step hooks on (%s)",
-            ", ".join(name for name in switches.ALL if switches.enabled(name)),
+            ", ".join(
+                name
+                for name in switches.ALL
+                if switches.enabled(name) and name not in _IMAGE_INCOMPATIBLE
+            ),
         )

@@ -95,6 +95,11 @@ SGLANG_READS = {
     ),
     "srt/utils/device.py": ("is_cuda",),
     "srt/sampling/sampling_batch_info.py": (
+        "facts",
+        "custom_logit_processors",
+        "custom_logit_processor",
+        "all_greedy",
+        "sanitize",
         "penalties",
         "logit_bias",
         "watermark",
@@ -177,7 +182,15 @@ MAMBA_TRACK_PREPARED_ATTR = "_mega_step_graph_mamba_track_prepared"
 # Assigned by the decode step before anything reads them (the capture copy sets
 # them to None, so a read before the assignment fails the capture loudly).
 _BATCH_STEP_OUTPUTS = ("input_ids", "out_cache_loc")
-_DRAFT_INPUT_STEP_OUTPUTS = ("positions", "kv_indptr", "kv_indices")
+_DRAFT_INPUT_STEP_OUTPUTS = (
+    "positions",
+    "kv_indptr",
+    "kv_indices",
+    # The image's EagleDraftInput (5c6826e): the window-clipped counterparts of the
+    # pair above, assigned by the same draft metadata prep.
+    "window_kv_indptr",
+    "window_kv_indices",
+)
 
 _UNSUPPORTED_ENVS = (
     envs.SGLANG_DISABLE_DRAFT_EXTEND_CUDA_GRAPH,
@@ -312,6 +325,12 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
         ("enable_return_indexer_topk", cfg.enable_return_indexer_topk),
         ("kv_canary", cfg.kv_canary not in (None, "none")),
         ("elastic_ep_backend", cfg.elastic_ep_backend),
+        # Image sglang (5c6826e): a verify result carries a host KV weight-version
+        # record from capture time, which a replay would repeat.
+        (
+            "enable_prefill_weight_versions",
+            getattr(server_args, "enable_prefill_weight_versions", False),
+        ),
     )
     for name, value in unsupported_features:
         if value:
@@ -548,7 +567,10 @@ class _GrammarStep:
         )
         self.mask = torch.empty(host_mask.shape, dtype=host_mask.dtype, device=device)
         _check_host_copies()
-        eager_on_graph(self._build_mask, capture_stub=lambda: self.mask)()
+        # The image's eager_on_graph (5c6826e) has no capture_stub: output_factory
+        # gives the capture-time return value, and a replay copies the body's return
+        # into it (here the same buffer).
+        eager_on_graph(self._build_mask, output_factory=lambda: self.mask)()
         return GrammarMask(grammar, self.mask)
 
     def _build_mask(self) -> torch.Tensor:
@@ -566,7 +588,6 @@ class _GrammarStep:
             batch.sampling_info.vocab_size,
         )
         self.mask.copy_(vocab_mask, non_blocking=True)
-        batch.sampling_info.grammar_mask = None
         return self.mask
 
 
@@ -757,7 +778,14 @@ class EagleStepCudaGraphRunner:
         ):
             return "multimodal inputs"
         sampling_info = batch.sampling_info
-        if sampling_info.has_custom_logit_processor:
+        # The image's SGLang (5c6826e) keeps the per-launch sampling facts in
+        # ``sampling_info.facts`` (SamplingFacts); set_launch_state sets
+        # facts.custom_logit_processor and custom_logit_processors together.
+        facts = sampling_info.facts
+        if (
+            facts.custom_logit_processor
+            or sampling_info.custom_logit_processors is not None
+        ):
             return "custom logit processor"
         if sampling_info.penalties is not None:
             return "penalties"
@@ -767,7 +795,9 @@ class EagleStepCudaGraphRunner:
             return "watermark"
         if sampling_info.sampling_mask_batch_indices is not None:
             return "sampling masks requested"
-        if not sampling_info.is_all_greedy and not self._sampled_broadcast_ok:
+        if facts.sanitize:
+            return "logit sanitize stage"
+        if not facts.all_greedy and not self._sampled_broadcast_ok:
             return "sampled verify without a capturable TP broadcast"
         for name, value in vars(batch).items():
             if (
@@ -779,14 +809,13 @@ class EagleStepCudaGraphRunner:
         return None
 
     def _key(self, batch: ScheduleBatch, step_tensors) -> tuple:
-        sampling_info = batch.sampling_info
+        facts = batch.sampling_info.facts
         spec_info = batch.spec_info
         return (
             batch.seq_lens.shape[0],
-            sampling_info.is_all_greedy,
-            sampling_info.need_top_k_sampling,
-            sampling_info.need_top_p_sampling,
-            sampling_info.need_min_p_sampling,
+            # Every sampling fact (all_greedy, need_top_k/top_p/min_p, max_top_k,
+            # seeded, the stage flags, ...): the verify branches on them.
+            tuple(getattr(facts, name) for name in facts.__struct_fields__),
             spec_info.capture_hidden_mode,
             spec_info.future_dsa_topk_indices_available,
             spec_info.cuda_graph_compatible,
@@ -1006,7 +1035,7 @@ class EagleStepCudaGraphRunner:
             "Speculative step CUDA graph captured: batch size %d, %s, %s, "
             "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).",
             batch.seq_lens.shape[0],
-            "greedy" if batch.sampling_info.is_all_greedy else "sampled",
+            "greedy" if batch.sampling_info.facts.all_greedy else "sampled",
             "constrained" if batch.has_grammar else "unconstrained",
             len(step.static_inputs),
             len(step.graph._segments),
