@@ -175,7 +175,7 @@ class RowParallelEhProjModule(torch.nn.Module):
             and x_shard.dtype == torch.bfloat16
             and self.weight.dtype == torch.bfloat16
         ):
-            if _EH_FI:
+            if _EH_FI and m <= 32:  # H30: FlashInfer's cute-dsl low-M mm_bf16 supports M <= 32 only (draft extend reaches M=34+)
                 return self._forward_partial_fi(x_shard, m)
             from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
                 cutedsl_bf16_gemm,
