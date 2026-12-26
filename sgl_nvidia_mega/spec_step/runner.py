@@ -1116,6 +1116,16 @@ class EagleStepCudaGraphRunner:
             target = h44_glue.graph_publish_target(on_publish)
             if target is not None and target[1] is batch.req_pool_indices:
                 self._h44_publish_target = target
+        prof = None
+        prof_dir = os.environ.get("SGLANG_OPT_H79_CAPTURE_PROF", "")
+        if prof_dir and torch.distributed.get_rank() == 0 and not self._stats["h79_capture_prof"]:
+            # H79 DIAG: the host call sites of every captured launch (torch profiler, CPU ops with
+            # stacks, rank 0, first capture only).
+            self._stats["h79_capture_prof"] += 1
+            from torch.profiler import ProfilerActivity, profile
+
+            prof = profile(activities=[ProfilerActivity.CPU], with_stack=True)
+            prof.__enter__()
         try:
             step = self._capture(batch, step_tensors, self._output_layouts.get(key))
         except Exception as e:  # noqa: BLE001 (the key runs the regular step)
@@ -1123,6 +1133,14 @@ class EagleStepCudaGraphRunner:
         finally:
             if gc_was_enabled:
                 gc.enable()
+            if prof is not None:
+                prof.__exit__(None, None, None)
+                try:
+                    os.makedirs(prof_dir, exist_ok=True)
+                    prof.export_chrome_trace(os.path.join(prof_dir, "sg_capture_rank0.json"))
+                    logger.info("H79 DIAG: step-graph capture trace written to %s", prof_dir)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning("H79 DIAG: capture trace failed: %r", e)
         with torch.cuda.stream(self._stream):
             if torch.cuda.is_current_stream_capturing():
                 # The capture contexts end their captures, also on errors.
