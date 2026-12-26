@@ -75,6 +75,11 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
+    from sgl_nvidia_mega.spec_step import h94_fi_stream
+
+    if h94_fi_stream.enabled():
+        # H94 fix: FlashInfer autotune graphs off the forward stream (their reset frees its cuBLAS workspace).
+        h94_fi_stream.install()
     try:
         import sglang.kernels.plugin_kernels.nvidia.spec as megakernels
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
