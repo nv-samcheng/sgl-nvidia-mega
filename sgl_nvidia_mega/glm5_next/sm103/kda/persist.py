@@ -47,7 +47,9 @@ KC = 1024
 NKC = HID // KC
 THREADS = 320
 SUPPORTED_HEADS = (8, 16, 32)
-SUPPORTED_TOKENS = (5, 6)
+SUPPORTED_TOKENS = (5, 6, 7)   # H101: 7 = MTP 6 (K6) verify, PB+GOFF builds only
+T7_FLAGS = ("PB", "GOFF")      # added to any T=7 build (both bit-exact equivalents of the base)
+T7_REFUSED = ("PAIR", "LON", "DYNT", "ASYNCEPI", "C32")
 
 SOURCE = r"""
 typedef unsigned int u32;
@@ -110,6 +112,21 @@ typedef unsigned short u16;
 #define XRS (HID + 8)
 #define NAB (TT * TT)        /* TT(TT-1)/2 A_ts (s<t) + TT(TT+1)/2 B_ts (s<=t) */
 #define NABH ((NAB + 1) / 2)
+/* H101: token capacity of the per-head SMEM blocks (TC) and float4s per tagged P row (PQ, 3 tokens + tag each).
+   TT <= 6 keeps the original layout (TC 6, PQ 2: every constant below folds to its old value). T=7 (MTP 6 verify)
+   is built for the served TP8/TP4 options only. */
+#if TT > 6
+#define TC 8
+#define PQ 3
+#if !defined(PB) || !defined(GOFF) || defined(PAIR) || defined(LON) || defined(DYNT) || defined(ASYNCEPI) || defined(C32)
+#error "persistent KDA at T=7 needs PB and GOFF (no PAIR / LON / DYNT / ASYNCEPI / C32)"
+#endif
+#else
+#define TC 6
+#define PQ 2
+#endif
+#define PRW (4 * PQ)
+#define NRED (TC * TC)
 
 static __device__ __forceinline__ u32 smem_u32(const void* p) {
   u64 a; asm("cvta.to.shared.u64 %0, %1;" : "=l"(a) : "l"((u64)p)); return (u32)a;
@@ -447,11 +464,18 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #define READ_ROWS() do { slot = __ldcg(a.slots); srow = __ldcg(a.srows); rrow = __ldcg(a.rrows); } while (0)
     // tile epilogue for one 16-row tile (rows t16*16 + r): BF16 round, conv(4)+SiLU / sigmoid / raw,
     // ring + conv-window side effects, tagged P store. `sum6` = this lane's row's TT token sums.
+#if TT > 6
+#define SEQ_EXT , raw_[6], raw_[7]
+#define P_EXT_STORE pr[2] = make_float4(out_[6], 0.f, 0.f, __uint_as_float(PTAG));
+#else
+#define SEQ_EXT
+#define P_EXT_STORE
+#endif
 #define EPI_ROW(ROW, SUMS, CW, CH) do { \
-      const int row_ = (ROW); float raw_[6], out_[6]; if (!ROW_OK(row_)) break; \
-      _Pragma("unroll") for (int k = 0; k < 6; ++k) { raw_[k] = k < TT ? bfr(SUMS[k]) : 0.f; out_[k] = 0.f; } \
+      const int row_ = (ROW); float raw_[TC], out_[TC]; if (!ROW_OK(row_)) break; \
+      _Pragma("unroll") for (int k = 0; k < TC; ++k) { raw_[k] = k < TT ? bfr(SUMS[k]) : 0.f; out_[k] = 0.f; } \
       if (row_ < 3 * DD) { \
-        const float seq_[9] = {CH[0], CH[1], CH[2], raw_[0], raw_[1], raw_[2], raw_[3], raw_[4], raw_[5]}; \
+        const float seq_[TC + 3] = {CH[0], CH[1], CH[2], raw_[0], raw_[1], raw_[2], raw_[3], raw_[4], raw_[5] SEQ_EXT}; \
         _Pragma("unroll") for (int t = 0; t < TT; ++t) { \
           float y = __fmaf_rn(seq_[t], CW[0], seq_[t + 1] * CW[1]); \
           y = __fmaf_rn(seq_[t + 2], CW[2], y); y = __fmaf_rn(seq_[t + 3], CW[3], y); \
@@ -475,8 +499,9 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       } else { \
         _Pragma("unroll") for (int t = 0; t < TT; ++t) out_[t] = raw_[t]; \
       } \
-      float4* pr = (float4*)(P + (u64)row_ * 8); \
+      float4* pr = (float4*)(P + (u64)row_ * PRW); \
       pr[0] = make_float4(out_[0], out_[1], out_[2], __uint_as_float(PTAG)); pr[1] = make_float4(out_[3], out_[4], out_[5], __uint_as_float(PTAG)); \
+      P_EXT_STORE \
     } while (0)
 #define EPI_CONST(T_, CW, CH) do { const int _row = (T_) * 16 + (lane & 15); \
       CW[0] = CW[1] = CW[2] = CW[3] = 0.f; CH[0] = CH[1] = CH[2] = 0.f; \
@@ -731,20 +756,20 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     // ======================= core CTA: heads h0 .. h0+HPC-1 (PAIR: half of head h0) =======================
     const int h0 = CORE_H0(bid);
     float* s_fa = (float*)smem;                       // [TT][128]
-    float* s_ga = s_fa + 6 * 128;                     // [TT][128]
-    float* hb = s_ga + 6 * 128;                       // per-head blocks
-#define HBLK (5 * 6 * 128 + 2 * 6 * 128 + 6 * 128 + 128 + 72 + 8 + 4 * 36 * 1)
+    float* s_ga = s_fa + TC * 128;                    // [TT][128]
+    float* hb = s_ga + TC * 128;                      // per-head blocks
+#define HBLK (5 * TC * 128 + 2 * TC * 128 + TC * 128 + 128 + 2 * NRED + 8 + 4 * NRED * 1)
 #define S_DEC(hh) (hb + (hh) * HBLK)
-#define S_OG(hh)  (S_DEC(hh) + 6 * 128)
-#define S_K(hh)   (S_OG(hh) + 6 * 128)
-#define S_Q(hh)   (S_K(hh) + 6 * 128)
-#define S_O(hh)   (S_Q(hh) + 6 * 128)
-#define S_KQD(hh) (S_O(hh) + 6 * 128)                 /* [TT][128] k-part, then [TT][128] q-part at +TT*128 */
-#define S_KR(hh)  (S_KQD(hh) + 2 * 6 * 128)
-#define S_DC5(hh) (S_KR(hh) + 6 * 128)
-#define S_AB(hh)  (S_DC5(hh) + 128)                   /* [72]: A at t*6+s, B at 36+t*6+s */
-#define S_BETA(hh) (S_AB(hh) + 72)
-#define S_RED(hh) (S_BETA(hh) + 8)                    /* [4][36] */
+#define S_OG(hh)  (S_DEC(hh) + TC * 128)
+#define S_K(hh)   (S_OG(hh) + TC * 128)
+#define S_Q(hh)   (S_K(hh) + TC * 128)
+#define S_O(hh)   (S_Q(hh) + TC * 128)
+#define S_KQD(hh) (S_O(hh) + TC * 128)                /* [TT][128] k-part, then [TT][128] q-part at +TT*128 */
+#define S_KR(hh)  (S_KQD(hh) + 2 * TC * 128)
+#define S_DC5(hh) (S_KR(hh) + TC * 128)
+#define S_AB(hh)  (S_DC5(hh) + 128)                   /* [2*NRED]: A at t*TC+s, B at NRED+t*TC+s */
+#define S_BETA(hh) (S_AB(hh) + 2 * NRED)
+#define S_RED(hh) (S_BETA(hh) + 8)                    /* [4][NRED] */
     u16* s_wfb = (u16*)(hb + HPC * HBLK);             // [HPC][128][WRS]
     u16* s_wgb = s_wfb + HPC * 128 * WRS;
     (void)s_wgb; (void)s_ga;
@@ -1041,7 +1066,23 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
     }
     TS(3);
-#ifdef PB
+#if defined(PB) && TT > 6
+    {
+      // H101 T=7: 7 x 128 f_a values over 256 threads (4 rounds), PQ = 3 float4s per row
+      const float* pp[4]; float4 r[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int idx = tid + 256 * i, ii = idx < TT * 128 ? idx : tid;
+        pp[i] = P + (u64)(ROW_FA + (ii & 127)) * PRW + ((ii >> 7) / 3) * 4;
+      }
+      poll4<4>(r, pp, PTAG);
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int idx = tid + 256 * i;
+        if (idx < TT * 128) s_fa[idx] = comp3(r[i], (idx >> 7) % 3);
+      }
+    }
+#elif defined(PB)
     {
 #ifdef GOFF
       const float* pp[3]; float4 r[3];
@@ -1133,7 +1174,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     for (int hh = 0; hh < HPC; ++hh) {   // q (tid < 128) / k (tid >= 128) channel, post conv+SiLU from the stream epilogue
       const int cc = tid & 127, isk = tid >> 7;
       const int ch = (isk ? DD : 0) + (h0 + hh) * 128 + cc;
-#ifdef PB
+#if defined(PB) && TT > 6
+      const float* pp[3] = {P + (u64)ch * PRW, P + (u64)ch * PRW + 4, P + (u64)ch * PRW + 8}; float4 r[3];
+      poll4<3>(r, pp, PTAG);
+      const float vv[TC] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z, r[2].x, 0.f};
+#elif defined(PB)
       const float* pp[2] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4}; float4 r[2];
       poll4<2>(r, pp, PTAG);
       const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
@@ -1191,7 +1236,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             float v = ab[idx];
 #pragma unroll
             for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-            if (lane == 0) S_RED(hh)[(warp & 3) * 36 + idx] = v;
+            if (lane == 0) S_RED(hh)[(warp & 3) * NRED + idx] = v;
           }
         }
 #else
@@ -1202,7 +1247,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             float v = ab[idx];
 #pragma unroll
             for (int off = 16; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-            if (lane == 0) S_RED(hh)[(warp & 3) * 36 + idx] = v;
+            if (lane == 0) S_RED(hh)[(warp & 3) * NRED + idx] = v;
           }
         }
 #endif
@@ -1212,12 +1257,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     TS(13);
     if (tid < NAB * HPC) {
       const int hh = tid / NAB, i = tid % NAB;
-      const float v = (S_RED(hh)[i] + S_RED(hh)[36 + i]) + (S_RED(hh)[72 + i] + S_RED(hh)[108 + i]);
+      const float v = (S_RED(hh)[i] + S_RED(hh)[NRED + i]) + (S_RED(hh)[2 * NRED + i] + S_RED(hh)[3 * NRED + i]);
       int n = 0, slot_ = 0;
       for (int s0 = 0; s0 < TT; ++s0)
         for (int t = s0; t < TT; ++t) {
-          if (t > s0) { if (n == i) slot_ = t * 6 + s0; ++n; }
-          if (n == i) slot_ = 36 + t * 6 + s0; ++n;
+          if (t > s0) { if (n == i) slot_ = t * TC + s0; ++n; }
+          if (n == i) slot_ = NRED + t * TC + s0; ++n;
         }
       S_AB(hh)[slot_] = v;
     }
@@ -1257,7 +1302,14 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
       const int ch = 2 * DD + (h0 + hh) * 128 + j;
-#ifdef PB
+#if defined(PB) && TT > 6
+      const float* pv = P + (u64)ch * PRW; const float* pb = P + (u64)(ROW_BETA + h0 + hh) * PRW;
+      const float* pp[6] = {pv, pv + 4, pv + 8, pb, pb + 4, pb + 8};
+      float4 r[6];
+      poll4<6>(r, pp, PTAG);
+      const float vv[TC] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z, r[2].x, 0.f};
+      const float bt[TC] = {r[3].x, r[3].y, r[3].z, r[4].x, r[4].y, r[4].z, r[5].x, 0.f};
+#elif defined(PB)
       const float* pp[4] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4, P + (u64)(ROW_BETA + h0 + hh) * 8, P + (u64)(ROW_BETA + h0 + hh) * 8 + 4};
       float4 r[4];
       poll4<4>(r, pp, PTAG);
@@ -1274,11 +1326,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int t = 0; t < TT; ++t) {
         float ut = U[hh][t];
 #pragma unroll
-        for (int s0 = 0; s0 < t; ++s0) ut += dl[hh][s0] * ab[t * 6 + s0];
+        for (int s0 = 0; s0 < t; ++s0) ut += dl[hh][s0] * ab[t * TC + s0];
         dl[hh][t] = (vv[t] - ut) * bt[t];
         float ot = O[hh][t];
 #pragma unroll
-        for (int s0 = 0; s0 <= t; ++s0) ot += dl[hh][s0] * ab[36 + t * 6 + s0];
+        for (int s0 = 0; s0 <= t; ++s0) ot += dl[hh][s0] * ab[NRED + t * TC + s0];
         if (half == 0) S_O(hh)[t * 128 + j] = ot;
       }
     }
@@ -1318,8 +1370,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   else if (warp < 10 && bid >= NS && CORE_H0(bid) < NH) {
     // ======================= H90 GOFF: warps 8-9 of a core CTA compute the output gate off the critical path ====
     const int h0 = CORE_H0(bid), wl = warp - 8, tl = tid - 256;
-    float* s_ga = (float*)smem + 6 * 128;
-    float* hb = s_ga + 6 * 128;
+    float* s_ga = (float*)smem + TC * 128;
+    float* hb = s_ga + TC * 128;
     u16* s_wgb = (u16*)(hb + HPC * HBLK) + HPC * 128 * WRS;
     for (int i = tl; i < HPC * 128 * 16; i += 64) {
       const int r = i >> 4, cc = i & 15;
@@ -1330,10 +1382,10 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     const int slot = __ldcg(a.slots), srow = __ldcg(a.srows), rrow = __ldcg(a.rrows);
     if (!(slot < 0 || srow < 0 || rrow < 0)) {
 #pragma unroll
-      for (int b2 = 0; b2 < 2; ++b2) {
+      for (int b2 = 0; b2 < (TT * 128 + 383) / 384; ++b2) {
         const float* pp[6]; float4 r[6];
 #pragma unroll
-        for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i), ii = idx < TT * 128 ? idx : tl; pp[i] = P + (u64)(ROW_GA + (ii & 127)) * 8 + ((ii >> 7) >= 3 ? 4 : 0); }
+        for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i), ii = idx < TT * 128 ? idx : tl; pp[i] = P + (u64)(ROW_GA + (ii & 127)) * PRW + ((ii >> 7) / 3) * 4; }
         poll4<6>(r, pp, PTAG);
 #pragma unroll
         for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i); if (idx < TT * 128) s_ga[idx] = comp3(r[i], (idx >> 7) % 3); }
@@ -1385,10 +1437,22 @@ def ncore_of(defs, heads: int = 16) -> int:
     return 8 if heads == 8 else 16
 
 
-def core_smem(heads: int, ncore: int) -> int:
+def core_smem(heads: int, ncore: int, tokens: int = 6) -> int:
     hpc = max(1, heads // ncore)
-    hblk = 5 * 6 * 128 + 2 * 6 * 128 + 6 * 128 + 128 + 72 + 8 + 4 * 36
-    return (2 * 6 * 128 + hpc * hblk) * 4 + 2 * hpc * 128 * 136 * 2 + 64
+    tc = 8 if tokens > 6 else 6
+    nred = tc * tc
+    hblk = 5 * tc * 128 + 2 * tc * 128 + tc * 128 + 128 + 2 * nred + 8 + 4 * nred
+    return (2 * tc * 128 + hpc * hblk) * 4 + 2 * hpc * 128 * 136 * 2 + 64
+
+
+def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
+    """H101: the compile flags of a T-token build. T=7 always carries PB and GOFF; it refuses T7_REFUSED."""
+    if int(tokens) <= 6:
+        return tuple(flags)
+    bad = [f for f in flags if f in T7_REFUSED]
+    if bad:
+        raise ValueError(f"persistent KDA T=7 does not support {bad}")
+    return tuple(flags) + tuple(f for f in T7_FLAGS if f not in flags)
 
 
 def default_defs(heads: int) -> tuple:
@@ -1414,10 +1478,11 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     from sgl_nvidia_mega.common import jit
 
     stages, flags = _split_defs(defs)
+    flags = flags_for_tokens(tokens, flags)
     if "C32" in flags and heads % 32 != 0:
         raise ValueError("C32 needs 32 local heads")
     check_h90_flags(heads, flags)
-    smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags, heads)))
+    smem = max(stream_smem(stages, tokens), core_smem(heads, ncore_of(flags, heads), tokens))
     if smem > 227 * 1024:
         raise ValueError(f"smem {smem}")
     major, minor = torch.cuda.get_device_capability(device_index)
@@ -1546,14 +1611,14 @@ class KdaPersistLayer:
         if self.ns * 3 < HID // 16:
             raise ValueError("too few stream CTAs for the o_proj tiles")
         nq = 3 * D + H + 256
-        self.P = torch.zeros(nq, 8, device=dev, dtype=torch.float32)
+        self.P = torch.zeros(nq, 12, device=dev, dtype=torch.float32)   # [o0 o1 o2 tag][o3 o4 o5 tag]([o6 . . tag] at T=7)
         self.ctl = torch.zeros(64, device=dev, dtype=torch.int32)
         if self.lon:
             # 3 generation buffers, all sentinel (0xFFFF) at start; the kernel clears buffer (gen+1)%3 as it goes
             self.On3 = torch.full((3, 6, D), -1, device=dev, dtype=torch.int16).view(torch.bfloat16)
         else:
-            self._on = torch.zeros(6, D, device=dev, dtype=torch.bfloat16)
-        self.Y = torch.zeros(6, HID, device=dev, dtype=torch.bfloat16)
+            self._on = torch.zeros(8, D, device=dev, dtype=torch.bfloat16)
+        self.Y = torch.zeros(8, HID, device=dev, dtype=torch.bfloat16)
         self.ts = torch.zeros(self.sms, 16, device=dev, dtype=torch.int64)
         self._built: set[int] = set()
 
@@ -1571,6 +1636,16 @@ class KdaPersistLayer:
         return self.On3[(int(self.ctl[0]) - 1) % 3]
 
     def precompile(self, tokens: int) -> None:
+        if int(tokens) > 6:
+            try:
+                if self.pair:
+                    raise ValueError("PAIR")
+                kernel(self.device.index, self.heads, int(tokens), self.defs)
+            except ValueError as e:
+                logger.warning("persistent KDA: no T=%d build (%s); that width uses the separate path", int(tokens), e)
+                return
+            self._built.add(int(tokens))
+            return
         kernel(self.device.index, self.heads, int(tokens), self.defs)
         self._built.add(int(tokens))
 

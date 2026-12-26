@@ -1339,10 +1339,17 @@ _KDA_PERSIST_CHECKED: dict[int, int] = {}
 
 
 def _kda_persist_takes(linear_attn_module: Any, num_rows: int) -> bool:
-    """Whether the persistent KDA kernel will serve this layer's verify (batch 1, 5 or 6 rows)."""
+    """Whether the persistent KDA kernel will serve this layer's verify (batch 1, 5, 6 or 7 rows, built)."""
     if _KDA_PERSIST_KEEP_PF or linear_attn_module is None or not _KDA_PERSIST:
         return False
-    return id(linear_attn_module) in _KDA_PERSIST and num_rows in (5, 6)
+    kp = _KDA_PERSIST.get(id(linear_attn_module))
+    return kp is not None and num_rows in _kda_persist_tokens() and kp.ready(num_rows)
+
+
+def _kda_persist_tokens() -> tuple:
+    from sgl_nvidia_mega.glm5_next.sm103.kda.persist import SUPPORTED_TOKENS
+
+    return SUPPORTED_TOKENS
 
 
 def _kda_persist_operands(lin: Any, layer: Any, forward_batch: Any, seq_len: int):
@@ -1357,7 +1364,7 @@ def _kda_persist_operands(lin: Any, layer: Any, forward_batch: Any, seq_len: int
     if int(fm.query_start_loc.shape[0]) - 1 != 1:
         return None, f"persist:requests={int(fm.query_start_loc.shape[0]) - 1}"
     draft = int(forward_batch.spec_info.draft_token_num)
-    if seq_len != draft or draft not in (5, 6):
+    if seq_len != draft or draft not in _kda_persist_tokens():
         return None, f"persist:rows={seq_len},draft={draft}"
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return None, "persist:ragged_verify_layout"
@@ -1405,7 +1412,7 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     ops, reason = _kda_persist_operands(lin, module.attn, forward_batch, int(x.shape[0]))
     if reason is None and not x.is_contiguous():
         reason = "persist:x_not_contiguous"
-    if reason is None and torch.cuda.is_current_stream_capturing() and not kp.ready(int(x.shape[0])):
+    if reason is None and not kp.ready(int(x.shape[0])) and (torch.cuda.is_current_stream_capturing() or int(x.shape[0]) > 6):
         reason = "persist:kernel_not_built_before_capture"
     if reason is not None:
         _log_handback_once("kda_persist", reason)
