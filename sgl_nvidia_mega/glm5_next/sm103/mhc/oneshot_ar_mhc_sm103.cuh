@@ -1514,7 +1514,7 @@ __device__ __forceinline__ void oneshot_cluster_spread_tail(
 //                summed in CTA order 0..15; every CTA normalizes and stores its own 256 outputs. Only the
 //                RMSNorm sum-of-squares order differs from KERNEL 3 (it is 1 ulp-level in inv_rms).
 template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger,
-          int kTail = 0, int kMinBlk = 1>
+          int kTail = 0, int kMinBlk = 1, bool kXFirst = false>
 __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
     static_assert(kWorldSize == 2 || kWorldSize == 4);
@@ -1589,9 +1589,11 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     const uint32_t recv_p0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_p[0]), 0u) : 0u;
     const uint32_t mbar0_c0 = (kTail == 1) ? mapa_shared_cluster(mbar0, 0u) : 0u;
 
-    const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
-    const uint32_t slot = step & 3u;
-    const uint32_t clear_slot = (step + 2u) & 3u;
+    // H48 kXFirst: warp 0 issues its local-partial loads before the row_steps acquire load (one L2 round trip
+    // off the AR send path; same values). Other threads do not use step on the kTail 1 path.
+    uint32_t step = kXFirst ? 0u : ld_acquire_gpu_u32(p.row_steps + t);
+    uint32_t slot = step & 3u;
+    uint32_t clear_slot = (step + 2u) & 3u;
 
     // Deferred Sinkhorn of the previous boundary (warp 1, overlapped with warp 0's AR).
     if (p.comb_in_raw && warp == 1) {
@@ -1696,6 +1698,11 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             local_u4 = pack_fp32_to_u4(local_acc);
         } else {
             local_u4 = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
+        }
+        if constexpr (kXFirst) {
+            step = ld_acquire_gpu_u32(p.row_steps + t);
+            slot = step & 3u;
+            clear_slot = (step + 2u) & 3u;
         }
         const uint4 send_u4 = canon_u4(local_u4);
 
@@ -2071,16 +2078,18 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 
 // kMinBlk = 2 (H41 LOWREG, flags bit4): __launch_bounds__(256, 2) caps the kernel at 128 regs/thread so a
 // co-resident persistent layer CTA fits beside a boundary CTA (H33 fix 2). Same code, same numerics.
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1>
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1,
+          bool kXFirst = false>
 inline cudaError_t set_cluster_attr() {
     return cudaFuncSetAttribute(
-        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk>,
+        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk, kXFirst>,
         cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
 }
 
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1>
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1,
+          bool kXFirst = false>
 inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
-    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk>;
+    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk, kXFirst>;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(kClCtas, p.M, 1);
     cfg.blockDim = dim3(kClThreads, 1, 1);
@@ -2126,7 +2135,7 @@ __device__ __forceinline__ void named_bar_sync_256(int id) {
     asm volatile("bar.sync %0, 256;" ::"r"(id) : "memory");
 }
 
-template <int kWorldSize, int kSinkhornIters, int kDeferredMode, int kProbe = 0>
+template <int kWorldSize, int kSinkhornIters, int kDeferredMode, int kProbe = 0, int kTrig = 0>
 __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
     static_assert(kWorldSize == 2 || kWorldSize == 4);
@@ -2195,7 +2204,7 @@ __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kerne
         cp_async_commit();
         pdl_wait();
         ARMHC_TS(1);
-        pdl_trigger();
+        if constexpr (kTrig == 0) pdl_trigger();
         cluster_wait_acquire();
         const uint32_t recv_r0 = mapa_shared_cluster(smem_addr_u32(&smem_recv_r[0]), 0u);
         const uint32_t recv_p0 = mapa_shared_cluster(smem_addr_u32(&smem_recv_p[0]), 0u);
@@ -2436,6 +2445,7 @@ __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kerne
         }
         ARMHC_TS(4);
         named_bar_sync_256(3);
+        if constexpr (kTrig == 1) pdl_trigger();  // H48 late trigger: dependents launch after the AR
         ARMHC_TS(5);
         cp_async_wait_all();
         if constexpr (kProbe == 0) {
@@ -2470,7 +2480,7 @@ __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kerne
             }
         }
         pdl_wait();
-        pdl_trigger();
+        if constexpr (kTrig == 0) pdl_trigger();
         cluster_wait_acquire();
         if (p.comb_in_raw && warp == 1) {
             const float craw = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
@@ -2479,6 +2489,7 @@ __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kerne
             asm volatile("bar.arrive 1, 64;" ::: "memory");
         }
         named_bar_sync_256(3);
+        if constexpr (kTrig == 1) pdl_trigger();
         if constexpr (kProbe == 0) {
             #pragma unroll
             for (int st = 0; st < 4; ++st) {
@@ -2652,19 +2663,26 @@ __global__ __launch_bounds__(kClThreads, 2) void oneshot_ar_mhc_cluster_ws_kerne
     cluster_wait_acquire();
 }
 
-template <int kWorldSize, int kDeferredMode, int kProbe = 0>
+// H48 bench knob: dynamic smem pad (bytes) on every WS launch (0 = none); a pad that fills the SM blocks every
+// co-resident neighbour (control arm: WS code without co-residency).
+inline int& ws_pad_bytes() { static int v = 0; return v; }
+
+template <int kWorldSize, int kDeferredMode, int kProbe = 0, int kTrig = 0>
 inline cudaError_t set_cluster_ws_attr() {
-    return cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<kWorldSize, 20, kDeferredMode, kProbe>,
-                                cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    cudaError_t e = cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<kWorldSize, 20, kDeferredMode, kProbe, kTrig>,
+                                         cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    if (e != cudaSuccess) return e;
+    return cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<kWorldSize, 20, kDeferredMode, kProbe, kTrig>,
+                                cudaFuncAttributeMaxDynamicSharedMemorySize, ws_pad_bytes());
 }
 
-template <int kWorldSize, int kDeferredMode, int kProbe = 0>
+template <int kWorldSize, int kDeferredMode, int kProbe = 0, int kTrig = 0>
 inline cudaError_t launch_cluster_ws_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
-    auto kern = oneshot_ar_mhc_cluster_ws_kernel<kWorldSize, 20, kDeferredMode, kProbe>;
+    auto kern = oneshot_ar_mhc_cluster_ws_kernel<kWorldSize, 20, kDeferredMode, kProbe, kTrig>;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(kClCtas, p.M, 1);
     cfg.blockDim = dim3(kClThreads, 1, 1);
-    cfg.dynamicSmemBytes = 0;
+    cfg.dynamicSmemBytes = static_cast<size_t>(ws_pad_bytes());
     cfg.stream = stream;
     cudaLaunchAttribute attr[2];
     attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
@@ -2685,9 +2703,13 @@ inline cudaError_t launch_cluster_ws_impl(const OneshotArMhcParams& p, cudaStrea
 inline cudaError_t launch_oneshot_ar_mhc_cluster(
     const OneshotArMhcParams& p, int world_size, int flags, cudaStream_t stream, int deferred_mode) {
 #define CL_DISPATCH_F(W, D)                                                              \
+    if ((flags & 512) && (flags & 4) && (flags & 2) && !(flags & 32)) {                  \
+        return launch_cluster_impl<W, D, false, true, 1, 1, true>(p, stream);            \
+    }                                                                                    \
     if ((flags & 32) && (flags & 4) && (flags & 2)) {                                    \
         if (flags & 64) return launch_cluster_ws_impl<W, D, 1>(p, stream);               \
         if (flags & 128) return launch_cluster_ws_impl<W, D, 2>(p, stream);              \
+        if (flags & 256) return launch_cluster_ws_impl<W, D, 0, 1>(p, stream);           \
         return launch_cluster_ws_impl<W, D, 0>(p, stream);                               \
     }                                                                                    \
     if ((flags & 16) && (flags & 2)) {                                                   \
@@ -2733,9 +2755,11 @@ inline cudaError_t set_cluster_attr_wd() {
     if ((e = set_cluster_attr<W, D, false, true, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, false, 2>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, true, 2>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true, 1, 1, true>()) != cudaSuccess) return e;
     if ((e = set_cluster_ws_attr<W, D, 0>()) != cudaSuccess) return e;
     if ((e = set_cluster_ws_attr<W, D, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_ws_attr<W, D, 2>()) != cudaSuccess) return e;
+    if ((e = set_cluster_ws_attr<W, D, 0, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, true, 0, 2>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, true, 1, 2>()) != cudaSuccess) return e;
     return set_cluster_attr<W, D, true, true>();
@@ -2771,7 +2795,9 @@ inline cudaError_t set_ws_carveout_wd(int pct) {
                                   cudaFuncAttributePreferredSharedMemoryCarveout, pct)) != cudaSuccess) return e;
     if ((e = cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<W, 20, D, 1>,
                                   cudaFuncAttributePreferredSharedMemoryCarveout, pct)) != cudaSuccess) return e;
-    return cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<W, 20, D, 2>,
+    if ((e = cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<W, 20, D, 2>,
+                                  cudaFuncAttributePreferredSharedMemoryCarveout, pct)) != cudaSuccess) return e;
+    return cudaFuncSetAttribute(oneshot_ar_mhc_cluster_ws_kernel<W, 20, D, 0, 1>,
                                 cudaFuncAttributePreferredSharedMemoryCarveout, pct);
 }
 inline cudaError_t set_ws_carveout(int pct) {

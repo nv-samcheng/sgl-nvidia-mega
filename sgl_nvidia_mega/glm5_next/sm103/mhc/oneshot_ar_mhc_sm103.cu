@@ -69,8 +69,11 @@ static void cluster_mode_init() {
     // H48: SGLANG_NVIDIA_MEGA_ARMHC_LOWREG=2 = warp-specialized PUSH tail at <= 128 regs, no spill (needs
     // EARLY_PDL=1 and PUSH_TAIL=1; bit-identical to PUSH_TAIL=1). Its co-resident cluster count (up to 2 CTAs
     // per SM) also bounds the RPC=1 M (CLUSTER_MAX_M may then go above 7).
+    // H48: SGLANG_NVIDIA_MEGA_ARMHC_XFIRST=1: PUSH tail with the local-partial loads issued before the row_steps
+    // acquire load (needs PUSH_TAIL=1 + EARLY_PDL=1; bit-identical).
+    const int xfirst = env_int("SGLANG_NVIDIA_MEGA_ARMHC_XFIRST", 0);
     g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0) | (lowreg == 1 ? 16 : 0) |
-                 (lowreg == 2 ? 32 : 0);
+                 (lowreg == 2 ? 32 : 0) | (xfirst ? 512 : 0);
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
@@ -209,6 +212,14 @@ std::vector<int64_t> ar_mhc_cluster_max_active(int64_t world_size) {
 std::vector<int64_t> set_ar_mhc_ws_carveout(int64_t pct, int64_t world_size) {
     cluster_mode_init();
     TORCH_CHECK(oneshot_ar_mhc::set_ws_carveout(static_cast<int>(pct)) == cudaSuccess, "set_ws_carveout failed");
+    if (world_size == 2 || world_size == 4) cluster_prepare(static_cast<int>(world_size));
+    return {g_cl.max_active, g_cl.max_active_ws};
+}
+
+// H48 bench: dynamic smem pad of the WS launches (bytes; 0 = none). Re-prepares world_size; returns max actives.
+std::vector<int64_t> set_ar_mhc_ws_pad(int64_t bytes, int64_t world_size) {
+    cluster_mode_init();
+    oneshot_ar_mhc::ws_pad_bytes() = static_cast<int>(bytes);
     if (world_size == 2 || world_size == 4) cluster_prepare(static_cast<int>(world_size));
     return {g_cl.max_active, g_cl.max_active_ws};
 }
@@ -604,6 +615,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_ar_mhc_next_comb_flags", &set_ar_mhc_next_comb_flags, "opt/ar-mhc: deferred-Sinkhorn flags for the next boundary launch");
     m.def("ar_mhc_cluster_will_run", &ar_mhc_cluster_will_run, "opt/ar-mhc: (m, world_size, use_pdl) -> cluster path taken");
     m.def("finalize_raw_comb", &finalize_raw_comb, "opt/ar-mhc: raw comb logits -> Sinkhorn comb");
+    m.def("set_ar_mhc_ws_pad", &set_ar_mhc_ws_pad, "H48 bench: (bytes, world_size) -> [max_active, max_active_ws]");
     m.def("set_ar_mhc_ws_carveout", &set_ar_mhc_ws_carveout, "H48: (pct, world_size) -> [max_active, max_active_ws]");
     m.def("ar_mhc_cluster_max_active", &ar_mhc_cluster_max_active, "H48: (world_size) -> [max_active, max_active_ws]");
     m.def("ar_mhc_cluster_func_attrs", &ar_mhc_cluster_func_attrs, "H41: (world_size, deferred_mode) -> regs/smem/local of the cluster variants");
