@@ -493,6 +493,13 @@ def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
 _H79_AB = bool(os.environ.get("SGLANG_OPT_H79_AB_FILE", ""))
 
 
+def _h79_first_decode(batch) -> bool:
+    try:
+        return all(len(r.output_ids) <= 1 for r in batch.reqs)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _h79_dot_dump(stream) -> None:
     """H79 DIAG (SGLANG_OPT_H79_GRAPH_DOT=DIR): the step graph being captured as a DOT file (rank 0,
     first capture), to read its root nodes, node types and edges."""
@@ -915,7 +922,10 @@ class EagleStepCudaGraphRunner:
         if self.disabled_reason is not None:
             self._count_step("disabled")
             return None
-        if _H79_AB:
+        if _H79_AB and _h79_first_decode(batch):
+            # Applied only at a new request's first decode step, which every TP rank runs in
+            # lockstep: a switch flipped while the server is idle takes effect on all ranks at
+            # the same step (a reset and recapture on some ranks only would desynchronise them).
             from sglang.srt.speculative import h79_glue
 
             changed = h79_glue.poll_ab()
