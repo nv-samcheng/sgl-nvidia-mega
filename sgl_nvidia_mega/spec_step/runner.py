@@ -505,7 +505,8 @@ def _h79_dot_dump(stream) -> None:
         _h79_dot_dump.done = True
         from cuda.bindings import runtime as rt
 
-        err, status, _, g, _, _ = rt.cudaStreamGetCaptureInfo(stream.cuda_stream)
+        res = rt.cudaStreamGetCaptureInfo(stream.cuda_stream)
+        err, g = res[0], res[3]
         os.makedirs(out_dir, exist_ok=True)
         path = os.path.join(out_dir, "sg_rank0.dot")
         flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10)
