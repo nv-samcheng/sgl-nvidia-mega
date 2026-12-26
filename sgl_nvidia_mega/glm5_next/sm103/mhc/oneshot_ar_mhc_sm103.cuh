@@ -1788,6 +1788,33 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             #pragma unroll
             for (int i = 0; i < 8; ++i) acc_x[i] = 0.0f;
             const int64_t slot_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+#ifdef ARMHC_PPOLL
+            // H92 parallel poll: issue the 7 lane loads at once and re-poll only lanes still holding the
+            // sentinel, instead of one dependent L2 round trip per lane. Same values, same rank-order sum.
+            uint4 rq[8];
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) {
+                if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+                else rq[r] = local_u4;
+            }
+            {
+                PollDeadline dl;
+                bool pend = true;
+                while (pend) {
+                    pend = false;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (r != p.rank && has_sentinel_u4(rq[r])) {
+                            rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+                            pend = true;
+                        }
+                    }
+                    if (pend && dl.expired(p.deadline_ns)) __trap();
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
+#else
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 uint4 rp;
@@ -1804,6 +1831,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                 }
                 acc_u4_fp32(acc_x, rp);
             }
+#endif
         } else {
         const __nv_bfloat162* lb2 = reinterpret_cast<const __nv_bfloat162*>(&local_u4);
         #pragma unroll
@@ -1826,6 +1854,29 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             acc_u4_fp32(acc_x, r0);
         } else {
             const int64_t recv_base = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+#ifdef ARMHC_PPOLL
+            // H92 parallel poll (see the kWorldSize == 8 branch): same values, same lane-order sum.
+            uint4 rq[3];
+            #pragma unroll
+            for (int lane_id = 0; lane_id < 3; ++lane_id) rq[lane_id] = ld_sys_u4(p.my_buf + recv_base + lane_id * p.lane_stride_u4);
+            {
+                PollDeadline dl;
+                bool pend = true;
+                while (pend) {
+                    pend = false;
+                    #pragma unroll
+                    for (int lane_id = 0; lane_id < 3; ++lane_id) {
+                        if (has_sentinel_u4(rq[lane_id])) {
+                            rq[lane_id] = ld_sys_u4(p.my_buf + recv_base + lane_id * p.lane_stride_u4);
+                            pend = true;
+                        }
+                    }
+                    if (pend && dl.expired(p.deadline_ns)) __trap();
+                }
+            }
+            #pragma unroll
+            for (int lane_id = 0; lane_id < 3; ++lane_id) acc_u4_fp32(acc_x, rq[lane_id]);
+#else
             #pragma unroll
             for (int lane_id = 0; lane_id < 3; ++lane_id) {
                 const uint4* poll_ptr = p.my_buf + recv_base + lane_id * p.lane_stride_u4;
@@ -1837,6 +1888,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                 }
                 acc_u4_fp32(acc_x, rp);
             }
+#endif
         }
         ARMHC_TS(3);
         if (p.comb_in_raw) {

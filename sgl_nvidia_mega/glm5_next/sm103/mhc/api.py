@@ -62,6 +62,10 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PROF", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_PROF")
         name = name + "_prof"
+    # H92: SGLANG_NVIDIA_MEGA_ARMHC_PPOLL=1 builds the parallel-lane-poll variant (bit-identical outputs).
+    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL", "0") not in ("", "0") and "ar_mhc" in name:
+        flags.append("-DARMHC_PPOLL")
+        name = name + "_ppoll"
     return load_sm103_cpp_extension(
         name=name,
         build_subdir=name,
