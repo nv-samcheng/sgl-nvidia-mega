@@ -636,6 +636,8 @@ class _StepGraph:
     sim_accept_len: Optional[torch.Tensor] = None
     sim_draw_args: Optional[Tuple[float, str, int, Optional[torch.Generator]]] = None
     grammar: Optional[_GrammarStep] = None
+    # H44 (SGLANG_OPT_H44_GRAPH_PUBLISH): the FutureMap whose seq-lens publish the graph does.
+    h44_future_map: Any = None
     num_replays: int = 0
     memory_bytes: int = 0
 
@@ -917,6 +919,19 @@ class EagleStepCudaGraphRunner:
             if all(
                 backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
             ):
+                if step.h44_future_map is not None:
+                    from sglang.srt.speculative import h44_glue
+
+                    target = h44_glue.graph_publish_target(on_publish)
+                    if (
+                        target is None
+                        or target[0] is not step.h44_future_map
+                        or target[1] is not batch.req_pool_indices
+                    ):
+                        # The graph publishes at batch.req_pool_indices into this
+                        # FutureMap: any other publish target runs the regular step.
+                        self._fallback("H44 graph publish target differs")
+                        return None
                 return self._replay(step, batch, on_publish, grammar_barrier)
             self._reset("the per-stage CUDA graphs were recaptured")
 
@@ -1037,6 +1052,13 @@ class EagleStepCudaGraphRunner:
         step, error = None, None
         gc_was_enabled = gc.isenabled()
         gc.disable()
+        self._h44_publish_target = None
+        if switches.enabled(switches.H44_GRAPH_PUBLISH):
+            from sglang.srt.speculative import h44_glue
+
+            target = h44_glue.graph_publish_target(on_publish)
+            if target is not None and target[1] is batch.req_pool_indices:
+                self._h44_publish_target = target
         try:
             step = self._capture(batch, step_tensors, self._output_layouts.get(key))
         except Exception as e:  # noqa: BLE001 (the key runs the regular step)
@@ -1179,6 +1201,19 @@ class EagleStepCudaGraphRunner:
                 )
                 ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
                 ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                h44_fm = None
+                target = getattr(self, "_h44_publish_target", None)
+                if target is not None and isinstance(
+                    capture_batch.req_pool_indices, torch.Tensor
+                ):
+                    # H44: the FutureMap seq-lens publish, at the end of the step as the
+                    # replay's eager publish was, reading the static req_pool_indices.
+                    from sglang.srt.speculative import h44_glue
+
+                    h44_glue.publish_in_graph(
+                        target[0], capture_batch.req_pool_indices, result.new_seq_lens
+                    )
+                    h44_fm = target[0]
                 _check_host_copies()
         finally:
             self._in_worker_call = False
@@ -1218,6 +1253,7 @@ class EagleStepCudaGraphRunner:
             sim_accept_len=sim_accept_len if draw_args else None,
             sim_draw_args=draw_args[0] if draw_args else None,
             grammar=grammar,
+            h44_future_map=h44_fm,
         )
 
     @staticmethod
@@ -1310,11 +1346,42 @@ class EagleStepCudaGraphRunner:
         self, step: _StepGraph, batch, on_publish, grammar_barrier
     ) -> GenerationBatchResult:
         holders = _holders(batch)
-        path = _copy_step_inputs(
-            step.static_inputs,
-            [getattr(holders[holder], name) for holder, name in step.input_names],
-            self._small_copy,
-        )
+        live_inputs = [getattr(holders[holder], name) for holder, name in step.input_names]
+        path = None
+        sim_loaded = False
+        if (
+            self._small_copy is not None
+            and step.sim_accept_len is not None
+            and switches.enabled(switches.H27_HOST_INTS)
+            and switches.enabled(switches.H44_PRELUDE)
+        ):
+            # H44: the input copy and the drawn simulated length in one launch (same draw,
+            # same generator, once per replay; same bytes to the same buffers).
+            from sglang.srt.speculative import h44_glue
+            from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
+
+            acc_len, method, max_len, generator = step.sim_draw_args
+            value = int(
+                sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
+            )
+            sim_loaded = True
+            if h44_glue.small_copy_with_ints(
+                step.static_inputs, live_inputs, (step.sim_accept_len,), ((value,),)
+            ):
+                path = "fused_ints"
+                if h44_glue.CHECK:
+                    ok = all(
+                        torch.equal(a, b.to(a.dtype))
+                        for a, b in zip(step.static_inputs, live_inputs)
+                    ) and int(step.sim_accept_len.item()) == value
+                    h44_glue.record_check("prelude", ok)
+            else:
+                path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
+                from sglang.kernels.ops.memory.small_copy import write_host_ints
+
+                write_host_ints((step.sim_accept_len,), ((value,),))
+        if path is None:
+            path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
         if self._small_copy is not None:
             self._stats[f"{path}_input_copies"] += 1
             key = (path, len(step.static_inputs))
@@ -1325,7 +1392,7 @@ class EagleStepCudaGraphRunner:
                     path.replace("_", "-"),
                     len(step.static_inputs),
                 )
-        if step.sim_accept_len is not None:
+        if step.sim_accept_len is not None and not sim_loaded:
             self._load_simulated_accept_len(step)
 
         slot = step.num_replays % _OUTPUT_RING_SIZE
@@ -1362,7 +1429,19 @@ class EagleStepCudaGraphRunner:
         result.copy_done = None
         step.ring_results[slot] = result
 
-        if on_publish is not None:
+        if step.h44_future_map is not None:
+            from sglang.srt.speculative import h44_glue
+
+            # The graph already wrote the seq lens; the event and flag stay on the host.
+            h44_glue.publish_host_part(step.h44_future_map)
+            if h44_glue.CHECK:
+                fm = step.h44_future_map
+                ok = torch.equal(
+                    fm.new_seq_lens_buf[batch.req_pool_indices],
+                    result.new_seq_lens.to(fm.new_seq_lens_buf.dtype),
+                )
+                h44_glue.record_check("publish", ok)
+        elif on_publish is not None:
             on_publish(result.new_seq_lens)
         if self._draft_extend_read_ends is SharedReadEnds.UNKNOWN:
             self.draft_model_runner.shared_read_done_event = None

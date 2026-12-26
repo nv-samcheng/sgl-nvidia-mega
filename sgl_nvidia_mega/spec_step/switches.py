@@ -40,6 +40,11 @@ FUSED_RELAY = "SGLANG_SPEC_FUSED_RELAY"
 # carrying the value as an argument, instead of a pinned-ring host-to-device copy.
 # Same name as the SGLang-side switch (sglang/srt/speculative/h27_glue.py).
 H27_HOST_INTS = "SGLANG_OPT_H27_HOST_INTS"
+# H44: the replay's input copy and the simulated-length write in one launch (needs
+# H27_HOST_INTS and STEP_GRAPH_FUSED_INPUT_COPY); the FutureMap seq-lens publish
+# captured at the end of the step graph. Same names as sglang/srt/speculative/h44_glue.py.
+H44_PRELUDE = "SGLANG_OPT_H44_PRELUDE"
+H44_GRAPH_PUBLISH = "SGLANG_OPT_H44_GRAPH_PUBLISH"
 
 ALL = (
     STEP_GRAPH,
