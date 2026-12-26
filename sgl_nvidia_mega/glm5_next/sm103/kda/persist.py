@@ -761,6 +761,18 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
 #pragma unroll
     for (int e = 0; e < 4; ++e) nw[e] = __ldg(a.normw + lane + 32 * e);
+#ifdef SL2PF
+    {
+      // H90: L2 prefetch of this CTA's committed state rows before the dependency wait. The slot read here may be
+      // stale (written by an earlier kernel of this step): a prefetch only moves lines into L2, so a wrong slot only
+      // wastes it; the state itself is read after the wait as before.
+      const int slot_pf = *(volatile const int*)a.slots;
+      if (slot_pf >= 0) {
+        const char* base = (const char*)(a.state + (u64)slot_pf * a.st_slot + (u64)h0 * DV * DK);
+        for (int i = tid; i < HPC * DV * DK * 4 / 128; i += 256) asm volatile("prefetch.global.L2 [%0];" :: "l"(base + (u64)i * 128));
+      }
+    }
+#endif
     TS(1);
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -1014,6 +1026,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       const float4* sp = (const float4*)(a.state + (u64)slot * a.st_slot + ((u64)(h0 + hh) * DV + j) * DK);
 #pragma unroll
       for (int i = 0; i < 16; ++i) { float4 v = __ldcg(sp + 2 * i + half); S[hh][4*i] = v.x; S[hh][4*i+1] = v.y; S[hh][4*i+2] = v.z; S[hh][4*i+3] = v.w; }
+#ifdef SEARLY
+      // H90: pin the state loads here (no sinking to the U/O use); emits no instruction, so no wait
+#pragma unroll
+      for (int i = 0; i < 64; ++i) asm volatile("" :: "f"(S[hh][i]));
+#endif
     }
     TS(3);
 #ifdef PB
