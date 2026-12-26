@@ -1755,6 +1755,19 @@ def _lm_head_fi_enabled() -> bool:
     return os.environ.get(LM_HEAD_FI_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
+# H83: SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ANY=1 (with LM_HEAD_FI=1) also routes lm_head shapes the plan
+# leaves on SGLang's stock path, e.g. TP8's 19360x4096 vocab shard (cuBLAS nvjet, BF16 logits), but
+# only when SGLang would produce BF16 logits there (no FP32 lm_head / FP32 logits config): the stock
+# kernel then writes BF16 logits from an FP32 accumulator, as FlashInfer does, so precision is
+# unchanged (accumulation order only). kb-h83 s1 (GB300, cold, graph): 19360x4096 M=1 25.21 -> 22.96 us,
+# M=6 25.41 -> 23.61, M=12 25.67 -> 24.21.
+LM_HEAD_FI_ANY_ENV = "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ANY"
+
+
+def _lm_head_fi_any() -> bool:
+    return os.environ.get(LM_HEAD_FI_ANY_ENV, "0").strip().lower() in ("1", "true", "yes")
+
+
 def _lm_head_fi_bf16(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -1839,12 +1852,15 @@ def _around_compute_lm_head(
                 _lm_head_fi_enabled()
                 and hidden_states.dim() == 2
                 and lm_head.weight.dim() == 2
-                and _GEMM_PLAN.tgv_decision(
-                    int(hidden_states.shape[0]),
-                    int(lm_head.weight.shape[0]),
-                    int(hidden_states.shape[1]),
+                and (
+                    _GEMM_PLAN.tgv_decision(
+                        int(hidden_states.shape[0]),
+                        int(lm_head.weight.shape[0]),
+                        int(hidden_states.shape[1]),
+                    )
+                    is True
+                    or (_lm_head_fi_any() and not want_fp32)
                 )
-                is True
             ):
                 fi_logits = _lm_head_fi_bf16(hidden_states, lm_head.weight, out)
                 if fi_logits is not None:
