@@ -1688,6 +1688,11 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     pdl_wait();
     ARMHC_TS(1);
     if constexpr (kEarlyTrigger) pdl_trigger();
+    // H106 ESTEP: CTA 0 warp 7 reads row t's step itself (no writer of row_steps[t] runs before its own store).
+    uint32_t step_w7 = 0u;
+    if constexpr (kEStep) {
+        if (cr == 0 && tid == 224) step_w7 = ld_acquire_gpu_u32(p.row_steps + t);
+    }
     if constexpr (kTail >= 1) cluster_wait_acquire();
     // Push targets: CTA 0's buffers (kTail 1). kTail 2 maps per destination below.
     const uint32_t recv_r0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_r[0]), 0u) : 0u;
@@ -2098,7 +2103,9 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     // warp-0 loop) from smem_r; pushed after the dot partials.
     float sqz = 0.0f;
     if constexpr (kSplitR) {
-        if (warp == 0) {
+        // computed by every warp (warp-uniform straight-line code, so the compiler can interleave it with the dot);
+        // only warp 0's value is pushed.
+        {
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 const uint4 u = *reinterpret_cast<const uint4*>(&smem_r[c][lane * 8]);
@@ -2190,7 +2197,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         cluster_arrive_relaxed();  // phase B: peers may exit (CTA 0 waits for it at its end)
         if constexpr (kEStep) {
             // H106 ESTEP: mbar0 complete => every CTA of the row read row_steps[t] before its pushes.
-            if (tid == 0) st_relaxed_gpu_u32(p.row_steps + t, step + 1u);
+            if (tid == 224) st_relaxed_gpu_u32(p.row_steps + t, step_w7 + 1u);
         }
     } else {
     if (lane == 0) {
