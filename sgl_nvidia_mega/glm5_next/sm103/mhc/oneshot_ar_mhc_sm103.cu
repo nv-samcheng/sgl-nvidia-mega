@@ -99,7 +99,20 @@ struct IpcRingState {
     void* owned_my_buf = nullptr;
     uint4* peer_buf[3] = {nullptr, nullptr, nullptr};
     std::vector<void*> opened_ptrs;
+    // H80 TP8 MNNVL ring (world_size 8; memory owned by the Python side's fabric/multicast allocation)
+    uint4* mc_buf = nullptr;
+    uint4* peer8[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
 };
+
+static void fill_ring_ptrs(oneshot_ar_mhc::OneshotArMhcParams& p, const IpcRingState& st) {
+    p.my_buf = st.my_buf;
+    p.peer_buf[0] = st.peer_buf[0];
+    p.peer_buf[1] = st.peer_buf[1];
+    p.peer_buf[2] = st.peer_buf[2];
+    p.mc_buf = st.mc_buf;
+    for (int r = 0; r < 8; ++r) p.peer8[r] = st.peer8[r];
+    p.rank = st.rank;
+}
 
 static IpcRingState g_rings[4];  // support multiple independent rings (e.g. mHC vs eh_proj)
 
@@ -146,6 +159,10 @@ static cudaError_t dispatch_ar_mhc(
     const int cf = g_next_comb_flags;
     g_next_comb_flags = 0;
     const int rpc = cluster_rpc(p.M, st.world_size, use_pdl, splits_k_override);
+    if (st.world_size == 8 && rpc != 1) {
+        g_next_comb_flags = 0;
+        TORCH_CHECK(false, "oneshot_ar_mhc TP8 ring: only the RPC=1 cluster path exists (M=", p.M, ")");
+    }
     if (rpc > 0) {
         p.comb_in_raw = cf & 1;
         p.comb_out_raw = (cf >> 1) & 1;
@@ -184,7 +201,7 @@ std::vector<int64_t> set_ar_mhc_cluster_mode(int64_t enabled, int64_t flags, int
     if (enabled >= 0) g_cl.enabled = static_cast<int>(enabled);
     if (flags >= 0) g_cl.flags = static_cast<int>(flags);
     if (max_m >= 0) g_cl.max_m = static_cast<int>(max_m);
-    if (world_size == 2 || world_size == 4) cluster_prepare(static_cast<int>(world_size));
+    if (world_size == 2 || world_size == 4 || world_size == 8) cluster_prepare(static_cast<int>(world_size));
     return {g_cl.enabled, g_cl.flags, g_cl.max_m, g_cl.max_active};
 }
 
@@ -339,6 +356,39 @@ void init_ipc_ring(
     }
 }
 
+// H80: TP8 (2 trays) ring for the cluster AR+mHC kernels on an MNNVL fabric allocation made by the caller
+// (torch symmetric memory or FlashInfer McastGPUBuffer): peer_ptrs[r] = rank r's ring (unicast mapping),
+// mcast_ptr = its multicast mapping (0: unicast stores). Layout [4 slots][8 lanes][max_m][512] uint4.
+int64_t mnnvl8_ring_bytes(int64_t max_m) {
+    return 4 * 8 * max_m * oneshot_ar_mhc::kRowVecs * static_cast<int64_t>(sizeof(uint4));
+}
+
+void init_mnnvl8_ring(int64_t ring_id, int64_t rank, int64_t max_m, const std::vector<int64_t>& peer_ptrs,
+                      int64_t mcast_ptr) {
+    TORCH_CHECK(ring_id >= 0 && ring_id < 4, "ring_id out of range");
+    TORCH_CHECK(rank >= 0 && rank < 8 && peer_ptrs.size() == 8, "need rank in [0, 8) and 8 peer pointers");
+    IpcRingState& st = g_rings[ring_id];
+    TORCH_CHECK(st.owned_my_buf == nullptr, "ring already holds an IPC buffer");
+    for (int r = 0; r < 8; ++r) {
+        TORCH_CHECK(peer_ptrs[r] != 0 && peer_ptrs[r] % 16 == 0, "bad peer ptr at rank ", r);
+        st.peer8[r] = reinterpret_cast<uint4*>(static_cast<uintptr_t>(peer_ptrs[r]));
+    }
+    TORCH_CHECK(mcast_ptr % 16 == 0, "bad multicast ptr");
+    st.mc_buf = reinterpret_cast<uint4*>(static_cast<uintptr_t>(mcast_ptr));
+    st.rank = static_cast<int>(rank);
+    st.world_size = 8;
+    st.max_m = static_cast<int>(max_m);
+    st.my_buf = st.peer8[rank];
+    st.lane_stride_u4 = static_cast<int64_t>(max_m) * oneshot_ar_mhc::kRowVecs;
+    st.slot_stride_u4 = 8 * st.lane_stride_u4;
+    const int64_t n_u32 = 4 * 8 * st.lane_stride_u4 * 4;
+    const int threads = 256;
+    const int blocks = static_cast<int>((n_u32 + threads - 1) / threads);
+    fill_sentinel_u32_kernel<<<blocks, threads>>>(reinterpret_cast<uint32_t*>(st.my_buf), n_u32);
+    cudaError_t err = cudaDeviceSynchronize();
+    TORCH_CHECK(err == cudaSuccess, "init_mnnvl8_ring sync failed: ", cudaGetErrorString(err));
+}
+
 void oneshot_ar_mhc_run(
     int64_t ring_id,
     const torch::Tensor& x_local,
@@ -367,7 +417,7 @@ void oneshot_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
@@ -388,10 +438,7 @@ void oneshot_ar_mhc_run(
     p.next_comb = next_comb.data_ptr<float>();
     p.part_ws = part_ws.data_ptr<float>();
     p.tickets = reinterpret_cast<uint32_t*>(tickets.data_ptr<int32_t>());
-    p.my_buf = st.my_buf;
-    p.peer_buf[0] = st.peer_buf[0];
-    p.peer_buf[1] = st.peer_buf[1];
-    p.peer_buf[2] = st.peer_buf[2];
+    fill_ring_ptrs(p, st);
     p.row_steps = reinterpret_cast<uint32_t*>(row_steps.data_ptr<int32_t>());
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
@@ -438,7 +485,7 @@ void oneshot_deferred_moe_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
@@ -472,10 +519,7 @@ void oneshot_deferred_moe_ar_mhc_run(
     p.next_comb = next_comb.data_ptr<float>();
     p.part_ws = part_ws.data_ptr<float>();
     p.tickets = reinterpret_cast<uint32_t*>(tickets.data_ptr<int32_t>());
-    p.my_buf = st.my_buf;
-    p.peer_buf[0] = st.peer_buf[0];
-    p.peer_buf[1] = st.peer_buf[1];
-    p.peer_buf[2] = st.peer_buf[2];
+    fill_ring_ptrs(p, st);
     p.row_steps = reinterpret_cast<uint32_t*>(row_steps.data_ptr<int32_t>());
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
@@ -520,7 +564,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(moe_fp32.scalar_type() == torch::kFloat32, "moe_fp32 must be fp32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
@@ -546,10 +590,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     p.next_comb = next_comb.data_ptr<float>();
     p.part_ws = part_ws.data_ptr<float>();
     p.tickets = reinterpret_cast<uint32_t*>(tickets.data_ptr<int32_t>());
-    p.my_buf = st.my_buf;
-    p.peer_buf[0] = st.peer_buf[0];
-    p.peer_buf[1] = st.peer_buf[1];
-    p.peer_buf[2] = st.peer_buf[2];
+    fill_ring_ptrs(p, st);
     p.row_steps = reinterpret_cast<uint32_t*>(row_steps.data_ptr<int32_t>());
     p.slot_stride_u4 = st.slot_stride_u4;
     p.lane_stride_u4 = st.lane_stride_u4;
@@ -613,6 +654,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("oneshot_deferred_moe_ar_mhc_run", &oneshot_deferred_moe_ar_mhc_run, "Fused Deferred MoE Finalize + AR + mHC Boundary");
     m.def("oneshot_deferred_fp32_ar_mhc_run", &oneshot_deferred_fp32_ar_mhc_run, "Fused Deferred FP32 Zero + Shared + AR + mHC Boundary");
     m.def("set_ar_mhc_next_comb_flags", &set_ar_mhc_next_comb_flags, "opt/ar-mhc: deferred-Sinkhorn flags for the next boundary launch");
+    m.def("mnnvl8_ring_bytes", &mnnvl8_ring_bytes, "H80: bytes of the TP8 cluster ring for max_m");
+    m.def("init_mnnvl8_ring", &init_mnnvl8_ring, "H80: (ring_id, rank, max_m, peer_ptrs[8], mcast_ptr) TP8 cluster ring");
     m.def("ar_mhc_cluster_will_run", &ar_mhc_cluster_will_run, "opt/ar-mhc: (m, world_size, use_pdl) -> cluster path taken");
     m.def("finalize_raw_comb", &finalize_raw_comb, "opt/ar-mhc: raw comb logits -> Sinkhorn comb");
     m.def("set_ar_mhc_ws_pad", &set_ar_mhc_ws_pad, "H48 bench: (bytes, world_size) -> [max_active, max_active_ws]");
