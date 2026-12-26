@@ -159,9 +159,9 @@ static cudaError_t dispatch_ar_mhc(
     const int cf = g_next_comb_flags;
     g_next_comb_flags = 0;
     const int rpc = cluster_rpc(p.M, st.world_size, use_pdl, splits_k_override);
-    if (st.world_size == 8 && rpc != 1) {
+    if (st.world_size == 8 && rpc < 1) {
         g_next_comb_flags = 0;
-        TORCH_CHECK(false, "oneshot_ar_mhc TP8 ring: only the RPC=1 cluster path exists (M=", p.M, ")");
+        TORCH_CHECK(false, "oneshot_ar_mhc TP8 ring: no cluster path for M=", p.M, " (RPC=1 or the H95 RPC 2..4)");
     }
     if (rpc > 0) {
         p.comb_in_raw = cf & 1;

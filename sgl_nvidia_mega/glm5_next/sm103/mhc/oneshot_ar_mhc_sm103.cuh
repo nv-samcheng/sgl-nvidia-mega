@@ -3064,7 +3064,7 @@ __device__ __forceinline__ void cluster_ar_row(
         local_u4 = pack_fp32_to_u4(local_acc);
     } else if constexpr (kDeferredMode == 1) {
         float local_acc[8];
-        if (p.moe_shared != nullptr) {
+        if (kWorldSize != 8 && p.moe_shared != nullptr) {
             const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
             const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
             #pragma unroll
@@ -3128,6 +3128,19 @@ __device__ __forceinline__ void cluster_ar_row(
                 }
             }
         }
+        if constexpr (kWorldSize == 8) {
+            // H95 (as H80's KERNEL 3): stock TP8 order: routed experts first, then + shared.
+            if (p.moe_shared != nullptr) {
+                const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 f = __bfloat1622float2(s2[i]);
+                    local_acc[2 * i + 0] = add_f32(local_acc[2 * i + 0], f.x);
+                    local_acc[2 * i + 1] = add_f32(local_acc[2 * i + 1], f.y);
+                }
+            }
+        }
         local_u4 = pack_fp32_to_u4(local_acc);
     } else {
         local_u4 = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
@@ -3138,7 +3151,17 @@ __device__ __forceinline__ void cluster_ar_row(
     const uint32_t clear_slot = (step + 2u) & 3u;
     const uint4 send_u4 = canon_u4(local_u4);
 
-    if constexpr (kWorldSize == 2) {
+    if constexpr (kWorldSize == 8) {
+        // H95: TP8 MNNVL ring (as H80's KERNEL 3): lane = sender rank; one multicast store or 7 unicast stores.
+        const int64_t my_lane_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off +
+                                    static_cast<int64_t>(p.rank) * p.lane_stride_u4;
+        if (p.mc_buf != nullptr) {
+            multimem_st_sys_u4(p.mc_buf + my_lane_off, send_u4);
+        } else {
+            #pragma unroll
+            for (int d = 1; d < 8; ++d) st_sys_u4(p.peer8[(p.rank + d) & 7] + my_lane_off, send_u4);
+        }
+    } else if constexpr (kWorldSize == 2) {
         st_sys_u4(p.peer_buf[0] + static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off, send_u4);
     } else {
         const int64_t base_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
@@ -3148,7 +3171,14 @@ __device__ __forceinline__ void cluster_ar_row(
     }
 
     const uint4 sent_u4 = make_uint4(kSentU32, kSentU32, kSentU32, kSentU32);
-    if constexpr (kWorldSize == 2) {
+    if constexpr (kWorldSize == 8) {
+        const int64_t clr_base = static_cast<int64_t>(clear_slot) * p.slot_stride_u4 + vec_off;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (p.mc_buf == nullptr && r == p.rank) continue;
+            st_sys_u4(p.my_buf + clr_base + static_cast<int64_t>(r) * p.lane_stride_u4, sent_u4);
+        }
+    } else if constexpr (kWorldSize == 2) {
         st_sys_u4(p.my_buf + static_cast<int64_t>(clear_slot) * p.slot_stride_u4 + vec_off, sent_u4);
     } else {
         const int64_t clr_base = static_cast<int64_t>(clear_slot) * p.slot_stride_u4 + vec_off;
@@ -3171,6 +3201,36 @@ __device__ __forceinline__ void cluster_ar_row(
     for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
 
     float acc_x[8];
+    if constexpr (kWorldSize == 8) {
+        // H95 (as H80's KERNEL 3 + H92 PPOLL): FP32 sum from 0 in absolute rank order 0..7 (own partial at
+        // p.rank), bit-identical to the RPC=1 cluster kernel and to the stock TP8 AR; all 7 lane loads in flight.
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc_x[i] = 0.0f;
+        const int64_t slot_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+        uint4 rq[8];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+            else rq[r] = local_u4;
+        }
+        {
+            PollDeadline dl;
+            bool pend = true;
+            while (pend) {
+                pend = false;
+                #pragma unroll
+                for (int r = 0; r < 8; ++r) {
+                    if (r != p.rank && has_sentinel_u4(rq[r])) {
+                        rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+                        pend = true;
+                    }
+                }
+                if (pend && dl.expired(p.deadline_ns)) __trap();
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
+    } else {
     const __nv_bfloat162* lb2 = reinterpret_cast<const __nv_bfloat162*>(&local_u4);
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -3202,6 +3262,7 @@ __device__ __forceinline__ void cluster_ar_row(
             acc_u4_fp32(acc_x, rp);
         }
     }
+    }  // kWorldSize != 8
     if (p.comb_in_raw) {
         asm volatile("bar.sync %0, 64;" :: "r"(fin_bar) : "memory");
         #pragma unroll
@@ -3255,7 +3316,7 @@ __device__ __forceinline__ void cluster_ar_row(
 template <int kWorldSize, int kSinkhornIters, int kDeferredMode, int kRpc>
 __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kernel(
     const __grid_constant__ OneshotArMhcParams p, int cl_flags) {
-    static_assert(kWorldSize == 2 || kWorldSize == 4);
+    static_assert(kWorldSize == 2 || kWorldSize == 4 || kWorldSize == 8);
     static_assert(kRpc >= 2 && kRpc <= 4, "AR warps 0..RPC-1, finalize warps 4..4+RPC-1");
     const bool fast_sinkhorn = (cl_flags & 1) != 0;
     const bool early_trigger = (cl_flags & 2) != 0;
@@ -3520,6 +3581,7 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster_rpc(
     }
     CLR_W(2)
     CLR_W(4)
+    CLR_W(8)
 #undef CLR_W
 #undef CLR_R
     return cudaErrorInvalidValue;
@@ -3539,10 +3601,13 @@ inline cudaError_t set_cluster_rpc_attr_wd() {
 // Sets the cluster attribute on every RPC instantiation (OUTSIDE graph capture); returns the max active
 // 16-CTA clusters of the heaviest instantiation (RPC 4, mode 1), 0 => the RPC path is unusable.
 inline int prepare_cluster_rpc_path(int world_size) {
-    if (world_size == 8) return 0;  // H80: no TP8 RPC kernel (M > RPC=1 limit falls back to stock TP8)
+    // H95: TP8 RPC kernel (W=8 ring branch in cluster_ar_row).
     cudaError_t e = (world_size == 2)
         ? ((set_cluster_rpc_attr_wd<2, 0>() == cudaSuccess && set_cluster_rpc_attr_wd<2, 1>() == cudaSuccess)
                ? set_cluster_rpc_attr_wd<2, 2>() : cudaErrorInvalidValue)
+        : (world_size == 8)
+        ? ((set_cluster_rpc_attr_wd<8, 0>() == cudaSuccess && set_cluster_rpc_attr_wd<8, 1>() == cudaSuccess)
+               ? set_cluster_rpc_attr_wd<8, 2>() : cudaErrorInvalidValue)
         : ((set_cluster_rpc_attr_wd<4, 0>() == cudaSuccess && set_cluster_rpc_attr_wd<4, 1>() == cudaSuccess)
                ? set_cluster_rpc_attr_wd<4, 2>() : cudaErrorInvalidValue);
     if (e != cudaSuccess) {
@@ -3555,6 +3620,10 @@ inline int prepare_cluster_rpc_path(int world_size) {
             ? (which == 0 ? oneshot_ar_mhc_cluster_rpc_kernel<2, 20, 1, 4>
                           : (which == 1 ? oneshot_ar_mhc_cluster_rpc_kernel<2, 20, 2, 4>
                                         : oneshot_ar_mhc_cluster_rpc_kernel<2, 20, 0, 4>))
+            : (world_size == 8)
+            ? (which == 0 ? oneshot_ar_mhc_cluster_rpc_kernel<8, 20, 1, 4>
+                          : (which == 1 ? oneshot_ar_mhc_cluster_rpc_kernel<8, 20, 2, 4>
+                                        : oneshot_ar_mhc_cluster_rpc_kernel<8, 20, 0, 4>))
             : (which == 0 ? oneshot_ar_mhc_cluster_rpc_kernel<4, 20, 1, 4>
                           : (which == 1 ? oneshot_ar_mhc_cluster_rpc_kernel<4, 20, 2, 4>
                                         : oneshot_ar_mhc_cluster_rpc_kernel<4, 20, 0, 4>));
