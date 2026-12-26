@@ -3091,20 +3091,48 @@ template <int W, int D>
 inline cudaError_t launch_cluster_h106(int opt, const OneshotArMhcParams& p, cudaStream_t stream) {
     if constexpr (W == 2) { (void)opt; (void)p; (void)stream; return cudaErrorInvalidValue; } else
     switch (opt) {
+#ifdef ARMHC_H106_ALL
         case 1: return launch_cluster_impl<W, D, false, true, 1, 1, true, 1>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 2: return launch_cluster_impl<W, D, false, true, 1, 1, true, 2>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 3: return launch_cluster_impl<W, D, false, true, 1, 1, true, 3>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 4: return launch_cluster_impl<W, D, false, true, 1, 1, true, 4>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 5: return launch_cluster_impl<W, D, false, true, 1, 1, true, 5>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 6: return launch_cluster_impl<W, D, false, true, 1, 1, true, 6>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 7: return launch_cluster_impl<W, D, false, true, 1, 1, true, 7>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 8: return launch_cluster_impl<W, D, false, true, 1, 1, true, 8>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 9: return launch_cluster_impl<W, D, false, true, 1, 1, true, 9>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 10: return launch_cluster_impl<W, D, false, true, 1, 1, true, 10>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 11: return launch_cluster_impl<W, D, false, true, 1, 1, true, 11>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 12: return launch_cluster_impl<W, D, false, true, 1, 1, true, 12>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 13: return launch_cluster_impl<W, D, false, true, 1, 1, true, 13>(p, stream);
+#endif
+#ifdef ARMHC_H106_ALL
         case 14: return launch_cluster_impl<W, D, false, true, 1, 1, true, 14>(p, stream);
+#endif
         case 15: return launch_cluster_impl<W, D, false, true, 1, 1, true, 15>(p, stream);
         default: return cudaErrorInvalidValue;
     }
@@ -3112,20 +3140,48 @@ inline cudaError_t launch_cluster_h106(int opt, const OneshotArMhcParams& p, cud
 template <int W, int D>
 inline cudaError_t set_cluster_attr_h106() {
     cudaError_t e;
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 1>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 2>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 3>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 4>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 5>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 6>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 7>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 8>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 9>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 10>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 11>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 12>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 13>()) != cudaSuccess) return e;
+#endif
+#ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 14>()) != cudaSuccess) return e;
+#endif
     return set_cluster_attr<W, D, false, true, 1, 1, true, 15>();
 }
 

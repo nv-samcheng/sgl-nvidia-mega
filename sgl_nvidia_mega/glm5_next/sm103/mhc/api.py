@@ -66,6 +66,11 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_PPOLL")
         name = name + "_ppoll"
+    # H106: SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL=1 instantiates every H106 option 1..15 (benchmarks); the default build
+    # carries only the served ones (15, 22, 23).
+    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL", "0") not in ("", "0") and "ar_mhc" in name:
+        flags.append("-DARMHC_H106_ALL")
+        name = name + "_h106all"
     return load_sm103_cpp_extension(
         name=name,
         build_subdir=name,
