@@ -397,6 +397,106 @@ def _pf_join() -> None:
     pf = _PF_STATE.get("pf")
     if pf is not None:
         pf.join()
+    ipf = _IDXK_STATE.get("pf")
+    if ipf is not None:
+        ipf.join()
+
+
+# ---------------------------------------------------------------------------
+# H87: L2 prefetch of the next DSA layer's live pooled index-K pages (opt-in, bit-exact by construction)
+# ---------------------------------------------------------------------------
+# SGLANG_NVIDIA_MEGA_IDXK_L2PF=1: at the FFN(L-1) -> Attn(L) AR+mHC boundary of a DSA layer whose indexer
+# runs, a side stream prefetches into L2 the request's pooled index-K pages of layer L (from the indexer's
+# own 64-token page table and seq lens), so the paged-MQA logits read them from L2. Prefetch only: nothing
+# is written, every output is bit-identical with it on or off.
+#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MODE   pl2 (default) | pl2last | bulk
+#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_CTAS   CTAs per request (default 32)
+#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_M  only forwards with <= this many rows (default 16)
+#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_PAGES  cap on pooled pages per request, newest kept (default 0 = all)
+_IDXK_STATE: dict[str, Any] = {}
+
+
+def _idxk_config() -> Optional[dict[str, Any]]:
+    cfg = _IDXK_STATE.get("cfg")
+    if cfg is not None:
+        return cfg or None
+    import os
+
+    if os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF", "0").strip().lower() not in ("1", "true", "yes"):
+        _IDXK_STATE["cfg"] = {}
+        return None
+    cfg = {
+        "mode": os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MODE", "pl2").strip() or "pl2",
+        "ctas": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_CTAS", "32") or 32),
+        "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_M", "16") or 16),
+        "max_pages": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_PAGES", "0") or 0),
+    }
+    from sgl_nvidia_mega.common import idxk_prefetch
+
+    if cfg["mode"] not in idxk_prefetch.MODES:
+        cfg["mode"] = "pl2"
+    _IDXK_STATE["cfg"] = cfg
+    if _is_rank0():
+        logger.info("NVIDIA megakernel: GLM-5.3-Flash index-K L2 prefetch (H87) on: %s", cfg)
+    return cfg
+
+
+def _idxk_issue(layer: Any, forward_batch: Any, prev_topk_indices: Any, num_rows: int) -> None:
+    cfg = _idxk_config()
+    if cfg is None or _IDXK_STATE.get("off") or num_rows <= 0 or num_rows > cfg["max_m"]:
+        return
+    if getattr(layer, "is_linear_attn", False):
+        return
+    attn = getattr(layer, "self_attn", None)
+    indexer = getattr(attn, "indexer", None)
+    if indexer is None or not hasattr(indexer, "index_kpool"):
+        return
+    mode = forward_batch.forward_mode
+    if not (mode.is_target_verify() or mode.is_decode() or mode.is_draft_extend_v2()):
+        return
+    sri = getattr(attn, "should_run_indexer", None)
+    try:
+        if sri is not None and not sri(prev_topk_indices):
+            return
+        from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool
+
+        layer_id = attn.layer_id
+        md = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
+        pt = md.get_page_table_64()
+        sl = md.get_seqlens_int32()
+        pool = get_token_to_kv_pool()
+        buf = type(indexer)._get_index_k_read_buffer(pool, layer_id)
+        if buf.dim() != 2:
+            buf = buf.reshape(buf.shape[0], -1)
+        bs = int(getattr(forward_batch, "batch_size", 0) or sl.shape[0])
+        kpool = int(indexer.index_kpool)
+        tpp = int(getattr(pool, "index_page_size", 64))
+        if pt is None or sl is None or pt.dtype != torch.int32 or sl.dtype != torch.int32 or pt.dim() != 2:
+            raise RuntimeError(f"unexpected tables pt={getattr(pt, 'shape', None)} sl={getattr(sl, 'shape', None)}")
+        pf = _IDXK_STATE.get("pf")
+        if pf is None:
+            if torch.cuda.is_current_stream_capturing():
+                return  # first use must be eager (kernel compile)
+            from sgl_nvidia_mega.common import idxk_prefetch
+
+            idxk_prefetch.precompile(torch.cuda.current_device())
+            pf = idxk_prefetch.IdxkPrefetcher(
+                torch.device("cuda", torch.cuda.current_device()),
+                mode=cfg["mode"], ctas=cfg["ctas"], max_pages=cfg["max_pages"],
+            )
+            _IDXK_STATE["pf"] = pf
+        key = ("shape", tuple(pt.shape), tuple(sl.shape), bs, str(mode))
+        if key not in _LOGGED_FIRST_USE and _is_rank0():
+            _LOGGED_FIRST_USE.add(key)
+            logger.info(
+                "NVIDIA megakernel: H87 idxk L2 prefetch layer %s mode %s bs %d pt %s sl %s buf %s kpool %d",
+                layer_id, mode, bs, tuple(pt.shape), tuple(sl.shape), tuple(buf.shape), kpool,
+            )
+        pf.issue(pt, sl, bs, buf, kpool=kpool, tok_per_page=tpp)
+        _record_invocation("idxk_l2_prefetch")
+    except Exception as exc:  # never break the forward over a prefetch
+        _IDXK_STATE["off"] = True
+        logger.warning("NVIDIA megakernel: H87 idxk L2 prefetch turned off: %r", exc)
 
 
 def register_moe_flash_module(mlp: Any) -> None:
@@ -966,6 +1066,7 @@ def _around_glm5_next_decoder_layer_forward(
         # (not for a persistent KDA layer: it streams its own qkvbfg weights under the boundary).
         if not _kda_persist_takes(getattr(self, "self_attn", None), num_rows):
             _pf_issue(self, "attn", num_rows)
+        _idxk_issue(self, forward_batch, prev_topk_indices, num_rows)
         prev_mhc_state, owed = deferred
         boundary_kw = dict(
             residual=stream.residual,
