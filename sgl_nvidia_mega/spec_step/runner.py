@@ -493,6 +493,28 @@ def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
 _H79_AB = bool(os.environ.get("SGLANG_OPT_H79_AB_FILE", ""))
 
 
+def _h79_dot_dump(stream) -> None:
+    """H79 DIAG (SGLANG_OPT_H79_GRAPH_DOT=DIR): the step graph being captured as a DOT file (rank 0,
+    first capture), to read its root nodes, node types and edges."""
+    out_dir = os.environ.get("SGLANG_OPT_H79_GRAPH_DOT", "")
+    if not out_dir or getattr(_h79_dot_dump, "done", False):
+        return
+    try:
+        if torch.distributed.get_rank() != 0:
+            return
+        _h79_dot_dump.done = True
+        from cuda.bindings import runtime as rt
+
+        err, status, _, g, _, _ = rt.cudaStreamGetCaptureInfo(stream.cuda_stream)
+        os.makedirs(out_dir, exist_ok=True)
+        path = os.path.join(out_dir, "sg_rank0.dot")
+        flags = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 9) | (1 << 10)
+        (e,) = rt.cudaGraphDebugDotPrint(g, path.encode(), flags)
+        logger.info("H79 DIAG: step graph DOT %s (%s %s)", path, err, e)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("H79 DIAG: DOT dump failed: %r", e)
+
+
 def _h79_prelude_wanted() -> bool:
     return (
         switches.enabled("SGLANG_OPT_H79_PRELUDE")
@@ -1290,6 +1312,7 @@ class EagleStepCudaGraphRunner:
                     )
                     h44_fm = target[0]
                 _check_host_copies()
+                _h79_dot_dump(context.stream)
         finally:
             self._in_worker_call = False
             # The capture recorded no real event; the scheduler must not wait on it.
