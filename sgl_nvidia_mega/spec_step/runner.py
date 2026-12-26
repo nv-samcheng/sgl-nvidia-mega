@@ -1304,11 +1304,24 @@ class EagleStepCudaGraphRunner:
                     )
                 finally:
                     target_worker.sampling_barrier = barrier
-                ring_next_token_ids.index_copy_(
-                    0, ring_slot, result.next_token_ids[None]
-                )
-                ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
-                ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
+                h79_ring = False
+                if switches.enabled("SGLANG_OPT_H79_RING"):
+                    from sglang.srt.speculative import h79_glue
+
+                    h79_ring = h79_glue.ring_commit(
+                        ring_next_token_ids,
+                        ring_accept_lens,
+                        ring_slot,
+                        result.next_token_ids,
+                        result.accept_lens,
+                        _OUTPUT_RING_SIZE,
+                    )
+                if not h79_ring:
+                    ring_next_token_ids.index_copy_(
+                        0, ring_slot, result.next_token_ids[None]
+                    )
+                    ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
+                    ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
                 h44_fm = None
                 target = getattr(self, "_h44_publish_target", None)
                 if target is not None and isinstance(
