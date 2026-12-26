@@ -2878,9 +2878,7 @@ inline int prepare_cluster_path(int world_size) {
 template <int kWorldSize, int kDeferredMode>
 __device__ __forceinline__ void cluster_ar_row(
     const OneshotArMhcParams& p, int t, int cr, int lane, uint32_t step, int fin_bar,
-    __nv_bfloat16 (*smem_r)[kClSlice], float (*smem_part)[32], const float* smem_comb) {
-    const uint32_t slot = step & 3u;
-    const uint32_t clear_slot = (step + 2u) & 3u;
+    __nv_bfloat16 (*smem_r)[kClSlice], float (*smem_part)[32], const float* smem_comb, bool xfirst = false) {
     float sq_local = 0.0f;
     const int h_off = cr * kClSlice + lane * 8;
     const int64_t vec_off = static_cast<int64_t>(t) * kRowVecs + (h_off >> 3);
@@ -2975,6 +2973,10 @@ __device__ __forceinline__ void cluster_ar_row(
     } else {
         local_u4 = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
     }
+    // H48 XFIRST (cl_flags bit9): the row_steps acquire load follows the local-partial loads (same values).
+    if (xfirst) step = ld_acquire_gpu_u32(p.row_steps + t);
+    const uint32_t slot = step & 3u;
+    const uint32_t clear_slot = (step + 2u) & 3u;
     const uint4 send_u4 = canon_u4(local_u4);
 
     if constexpr (kWorldSize == 2) {
@@ -3145,9 +3147,10 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
     }
     if (w_valid && warp < 4) {
         const int t = tb + r_w;
-        const uint32_t step = ld_acquire_gpu_u32(p.row_steps + t);
+        const bool xfirst = (cl_flags & 512) != 0;
+        const uint32_t step = xfirst ? 0u : ld_acquire_gpu_u32(p.row_steps + t);
         cluster_ar_row<kWorldSize, kDeferredMode>(p, t, cr, lane, step, 2 + r_w, smem_r[r_w], smem_part[r_w],
-                                                  smem_comb[r_w]);
+                                                  smem_comb[r_w], xfirst);
     }
     // The tail row's step, read before cluster barrier #1 like every other CTA's read.
     const uint32_t step_t = tail_cta ? ld_acquire_gpu_u32(p.row_steps + tb + cr) : 0u;
