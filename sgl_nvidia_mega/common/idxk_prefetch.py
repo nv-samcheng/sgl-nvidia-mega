@@ -15,7 +15,8 @@ seq lens, writes nothing, and moves no data into registers, so every result is b
 it on or off. Launched without PDL; graph-capturable (stable pointer arguments).
 
 Modes: ``pl2`` (``prefetch.global.L2`` per 128-B line), ``pl2last`` (``::evict_last``),
-``bulk`` (``cp.async.bulk.prefetch.L2`` per page).
+``bulk`` (``cp.async.bulk.prefetch.L2`` per page), ``ld`` / ``ldlast`` (real 16-B loads into a
+never-stored register sink, L2 evict_normal / evict_last).
 """
 
 from __future__ import annotations
@@ -27,15 +28,16 @@ from typing import Optional
 import torch
 
 THREADS = 256
-MODES = {"pl2": 0, "pl2last": 1, "bulk": 2}
+MODES = {"pl2": 0, "pl2last": 1, "bulk": 2, "ld": 3, "ldlast": 4}
 
 SOURCE = r"""
 typedef unsigned long long u64;
+// One warp per pooled page (no 64-bit divisions in the loop): lane l takes lines l, l+32, ... of the page.
 extern "C" __global__ void __launch_bounds__(256) idxk_l2_prefetch(
     const int* __restrict__ pt, long long pt_req_stride, int pt_cols,
     const int* __restrict__ seqlens, long long sl_req_stride,
     u64 base, long long num_pages, int page_bytes, int kpool, int tok_per_page,
-    int mode, int max_pages)
+    int mode, int max_pages, unsigned int* __restrict__ sink)
 {
     const int b = blockIdx.y;
     const int L = seqlens[(long long)b * sl_req_stride];
@@ -47,33 +49,45 @@ extern "C" __global__ void __launch_bounds__(256) idxk_l2_prefetch(
     int j0 = 0;
     if (max_pages > 0 && npg > max_pages) j0 = npg - max_pages;  // keep the newest pages
     const int* row = pt + (long long)b * pt_req_stride;
-    const u64 tid = (u64)blockIdx.x * blockDim.x + threadIdx.x;
-    const u64 nthr = (u64)gridDim.x * blockDim.x;
-    if (mode == 2) {
-        const unsigned int sz = (unsigned int)(page_bytes & ~15);
-        for (u64 j = j0 + tid; j < (u64)npg; j += nthr) {
-            const int tp = row[kpool * j];
-            if (tp < 0) continue;
-            const long long pid = (long long)(tp / kpool);
-            if (pid >= num_pages) continue;
-            const u64 a = base + (u64)pid * (u64)page_bytes;
-            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(a), "r"(sz) : "memory");
-        }
-        return;
-    }
-    const u64 lpp = ((u64)page_bytes + 127) / 128;
-    const u64 n = (u64)(npg - j0) * lpp;
-    for (u64 u = tid; u < n; u += nthr) {
-        const u64 jj = u / lpp;
-        const u64 off = (u - jj * lpp) * 128;
-        const int tp = row[kpool * (j0 + jj)];
+    const int lane = threadIdx.x & 31;
+    const int gw = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    const int nw = (int)((gridDim.x * blockDim.x) >> 5);
+    const int lpp = (page_bytes + 127) >> 7;
+    unsigned int acc = 0;
+    u64 pol;
+    asm volatile("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(pol));
+    for (int j = j0 + gw; j < npg; j += nw) {
+        const int tp = __ldg(row + (long long)kpool * j);
         if (tp < 0) continue;
         const long long pid = (long long)(tp / kpool);
         if (pid >= num_pages) continue;
-        const u64 a = base + (u64)pid * (u64)page_bytes + off;
-        if (mode == 0) asm volatile("prefetch.global.L2 [%0];" :: "l"(a));
-        else asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(a));
+        const u64 p = base + (u64)pid * (u64)page_bytes;
+        if (mode == 0) {
+            for (int l = lane; l < lpp; l += 32) asm volatile("prefetch.global.L2 [%0];" :: "l"(p + ((u64)l << 7)));
+        } else if (mode == 1) {
+            for (int l = lane; l < lpp; l += 32) asm volatile("prefetch.global.L2::evict_last [%0];" :: "l"(p + ((u64)l << 7)));
+        } else if (mode == 2) {
+            if (lane == 0) {
+                const unsigned int sz = (unsigned int)(page_bytes & ~15);
+                asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(p), "r"(sz) : "memory");
+            }
+        } else {
+            // real loads (3 = evict_normal, 4 = evict_last), 16 B per lane per step, folded into a never-stored sink
+#pragma unroll 4
+            for (int o = lane * 16; o + 16 <= page_bytes; o += 512) {
+                unsigned int v0, v1, v2, v3;
+                if (mode == 3) {
+                    asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "l"(p + o));
+                } else {
+                    asm volatile("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+                                 : "=r"(v0), "=r"(v1), "=r"(v2), "=r"(v3) : "l"(p + o), "l"(pol));
+                }
+                acc ^= v0 ^ v1 ^ v2 ^ v3;
+            }
+        }
     }
+    if (acc == 0x9e3779b9u && sink != 0) sink[0] = acc;  // keeps the loads alive; never true in practice
 }
 """
 
@@ -118,7 +132,7 @@ def launch(page_table: torch.Tensor, seqlens: torch.Tensor, bs: int, buf: torch.
         ctypes.c_int(page_table.shape[1]),
         ctypes.c_uint64(seqlens.data_ptr()), ctypes.c_longlong(sl_per_req * seqlens.stride(0)),
         ctypes.c_uint64(buf.data_ptr()), ctypes.c_longlong(buf.shape[0]), ctypes.c_int(page_bytes),
-        ctypes.c_int(kpool), ctypes.c_int(tok_per_page), ctypes.c_int(MODES[mode]), ctypes.c_int(max_pages),
+        ctypes.c_int(kpool), ctypes.c_int(tok_per_page), ctypes.c_int(MODES[mode]), ctypes.c_int(max_pages), ctypes.c_uint64(0),
     ]
     params = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     cu = jit.driver()
