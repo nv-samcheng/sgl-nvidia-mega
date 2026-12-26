@@ -130,7 +130,10 @@ def _q_maps(q: torch.Tensor, weights: torch.Tensor, rows: int):
     t, none = cu.CUtensorMapDataType, cu.CUtensorMapSwizzle.CU_TENSOR_MAP_SWIZZLE_NONE
     tokens = q.shape[0] * q.shape[1]
     key = ("q", q.data_ptr(), weights.data_ptr(), weights.stride(0), tokens, rows)
-    return _cached(
+    # Under capture Q / weights addresses are stable graph-pool buffers: cache. Eager calls get fresh
+    # tensors each time, so build those maps without growing the cache.
+    get = _cached if torch.cuda.is_current_stream_capturing() else (lambda _k, make: make())
+    return get(
         key,
         lambda: (
             _encode(t.CU_TENSOR_MAP_DATA_TYPE_UINT8, q.data_ptr(), (HEAD_DIM, tokens * HEADS), (HEAD_DIM,),
