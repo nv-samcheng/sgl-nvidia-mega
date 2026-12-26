@@ -510,6 +510,8 @@ def _launch_mega_moe_fp32(
 
 
 _SE_MODE = os.environ.get("SGLANG_NVIDIA_MEGA_SE_MODE", "alt").strip().lower() or "alt"
+# early/serial only up to this many rows (K5 B<=2): at M=18/24 early costs +0.2/+0.26 ms (s5, router squeezed)
+_SE_EARLY_MAX_M = int(os.environ.get("SGLANG_NVIDIA_MEGA_SE_EARLY_MAX_M", "12") or 12)
 if _SE_MODE not in ("alt", "early", "serial"):
     raise ValueError(f"SGLANG_NVIDIA_MEGA_SE_MODE must be alt|early|serial, got {_SE_MODE!r}")
 
@@ -672,7 +674,7 @@ def _around_moe_forward_dual_stream(
     se_mode = _SE_MODE
     if (
         se_mode != "alt"
-        and int(hidden_states.shape[0]) > 0
+        and 0 < int(hidden_states.shape[0]) <= _SE_EARLY_MAX_M
         and getattr(self, "num_fused_shared_experts", 0) == 0
         and getattr(self, "shared_experts", None) is not None
     ):
