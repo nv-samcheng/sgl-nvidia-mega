@@ -488,6 +488,19 @@ def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
     }
 
 
+# H79 (sglang/srt/speculative/h79_glue.py): runtime A/B switch file, and the prelude that also
+# does the mamba-track gather (needs the H44 prelude: H27 host ints + fused input copy).
+_H79_AB = bool(os.environ.get("SGLANG_OPT_H79_AB_FILE", ""))
+
+
+def _h79_prelude_wanted() -> bool:
+    return (
+        switches.enabled("SGLANG_OPT_H79_PRELUDE")
+        and switches.enabled(switches.H27_HOST_INTS)
+        and switches.enabled(switches.H44_PRELUDE)
+    )
+
+
 # try_small_copy's per-tensor element limit.
 _SMALL_COPY_MAX_NUMEL = 8192
 
@@ -718,6 +731,8 @@ class EagleStepCudaGraphRunner:
         self._live_grammar_barrier = None
         self._draft_extend_read_ends = SharedReadEnds.UNKNOWN
         self.disabled_reason: Optional[str] = None
+        # H79: this step's deferred mamba-track gather (h79_glue.PendingGather).
+        self._h79_pending = None
 
     def _draft_extend_backend(self):
         draft_worker = self.worker.draft_worker
@@ -877,6 +892,13 @@ class EagleStepCudaGraphRunner:
         if self.disabled_reason is not None:
             self._count_step("disabled")
             return None
+        if _H79_AB:
+            from sglang.srt.speculative import h79_glue
+
+            changed = h79_glue.poll_ab()
+            if changed is not None and self._steps:
+                # Same-server A/B: recapture every key with the new setting.
+                self._reset("H79 A/B switch changed")
         self._step_outcome = None
         out = self._try_replay(batch, on_publish, grammar_barrier, pp_proxy_tensors)
         self._count_step(
@@ -911,15 +933,37 @@ class EagleStepCudaGraphRunner:
 
     def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
-        self._prepare_mamba_track(batch)
-        reason = self._ineligible_reason(batch, pp_proxy_tensors)
-        if reason is not None:
-            self._fallback(reason)
-            return None
-        step_tensors = _step_tensors(batch)
-        key = self._key(batch, step_tensors)
+        h79 = None
+        if self._small_copy is not None and _h79_prelude_wanted():
+            from sglang.srt.speculative import h79_glue as h79
 
+            h79.begin_defer()
+            try:
+                self._prepare_mamba_track(batch)
+            finally:
+                self._h79_pending = h79.end_defer()
+        else:
+            self._prepare_mamba_track(batch)
+        try:
+            reason = self._ineligible_reason(batch, pp_proxy_tensors)
+            if reason is not None:
+                self._h79_flush()
+                self._fallback(reason)
+                return None
+            step_tensors = _step_tensors(batch)
+            key = self._key(batch, step_tensors)
+        except BaseException:
+            self._h79_flush()
+            raise
         step = self._steps.get(key)
+        if (
+            step is None
+            or step.sim_accept_len is None
+            or not all(backend.graph_epoch == epoch for backend, epoch in step.stage_graphs)
+        ):
+            # Not a replay of a captured key: the deferred gather runs now, before any
+            # regular step, probe or capture reads it.
+            self._h79_flush()
         if step is not None:
             if all(
                 backend.graph_epoch == epoch for backend, epoch in step.stage_graphs
@@ -935,6 +979,7 @@ class EagleStepCudaGraphRunner:
                     ):
                         # The graph publishes at batch.req_pool_indices into this
                         # FutureMap: any other publish target runs the regular step.
+                        self._h79_flush()
                         self._fallback("H44 graph publish target differs")
                         return None
                 return self._replay(step, batch, on_publish, grammar_barrier)
@@ -963,6 +1008,13 @@ class EagleStepCudaGraphRunner:
         return self._capture_and_replay(
             key, batch, step_tensors, on_publish, grammar_barrier
         )
+
+    def _h79_flush(self) -> None:
+        pending, self._h79_pending = self._h79_pending, None
+        if pending is not None:
+            from sglang.srt.speculative import h79_glue
+
+            h79_glue.flush(pending)
 
     @staticmethod
     def _prepare_mamba_track(batch: ScheduleBatch) -> None:
@@ -1370,7 +1422,38 @@ class EagleStepCudaGraphRunner:
                 sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
             )
             sim_loaded = True
-            if h44_glue.small_copy_with_ints(
+            pending, self._h79_pending = self._h79_pending, None
+            h79_done = False
+            if pending is not None:
+                from sglang.srt.speculative import h79_glue
+
+                gi = [i for i, t in enumerate(live_inputs) if t is pending.out]
+                if len(gi) == 1:
+                    keep = [i for i in range(len(live_inputs)) if i != gi[0]]
+                    h79_done = h79_glue.prelude(
+                        [step.static_inputs[i] for i in keep],
+                        [live_inputs[i] for i in keep],
+                        (step.sim_accept_len,),
+                        ((value,),),
+                        pending,
+                        step.static_inputs[gi[0]],
+                    )
+                    if h79_done and h79_glue.CHECK:
+                        h79_glue.flush(pending)
+                        h79_glue.record_check(
+                            torch.equal(step.static_inputs[gi[0]], pending.out)
+                            and all(
+                                torch.equal(step.static_inputs[i], live_inputs[i].to(step.static_inputs[i].dtype))
+                                for i in keep
+                            )
+                            and int(step.sim_accept_len.item()) == value
+                        )
+                if not h79_done:
+                    # Not applicable: the stock gather first, then H44's path below.
+                    h79_glue.flush(pending)
+            if h79_done:
+                path = "h79_prelude"
+            elif h44_glue.small_copy_with_ints(
                 step.static_inputs, live_inputs, (step.sim_accept_len,), ((value,),)
             ):
                 path = "fused_ints"
@@ -1386,6 +1469,7 @@ class EagleStepCudaGraphRunner:
 
                 write_host_ints((step.sim_accept_len,), ((value,),))
         if path is None:
+            self._h79_flush()
             path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
         if self._small_copy is not None:
             self._stats[f"{path}_input_copies"] += 1
