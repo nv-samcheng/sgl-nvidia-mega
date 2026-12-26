@@ -224,19 +224,20 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
         if (warp_idx == kProd) {
             // ---------------- producer ----------------
             if (not prewait) cudaGridDependencySynchronize();
-            // dynamic: lanes 0, 1 hold the two first grabs (pairs of tiles); static: tiles c + j * grid
-            uint32_t tk = 0;
-            if (dynamic and lane < 2) tk = atomicAdd(sched, 2u);
+            // lanes 0..3: pages of the static tiles c, c + grid; lane 0: the first grab; all: the length
             const uint32_t sp = lane < 2 ? 2 * cta + lane : 2 * (cta + grid) + (lane - 2);
             const uint32_t len = __ldg(context_lens + (kRows - 1));
-            const uint32_t spec = (not dynamic and lane < 4 and sp < block_table_width) ? __ldg(block_table + sp) : 0u;
+            const uint32_t spec = (lane < 4 and sp < block_table_width) ? __ldg(block_table + sp) : 0u;
+            uint32_t grab = 0;
+            if (dynamic and lane == 0) grab = atomicAdd(sched, 2u);
             const uint32_t np = (len + kPage - 1) / kPage;
             const uint32_t T = (len + kTileKeys - 1) / kTileKeys;
+            if (st and lane == 0) st[2] = gtimer();
             uint32_t k = 0;
-            auto put = [&](uint32_t f, uint32_t c0, uint32_t c1) {
+            auto put = [&](uint32_t f, uint32_t c0, uint32_t c1, bool wait_empty) {
                 const uint32_t s = k % kKVStages, ph = (k / kKVStages) & 1;
                 if (cute::elect_one_sync()) {
-                    if (k >= kKVStages) smem.empty_kv[s].wait(ph ^ 1);
+                    if (wait_empty) smem.empty_kv[s].wait(ph ^ 1);
                     smem.tile[s] = f;
                     if (2 * f + 1 < np) issue_kv<true>(smem, s, c0, c1, &tensor_map_kv, &tensor_map_sf_kv);
                     else issue_kv<false>(smem, s, c0, c1, &tensor_map_kv, &tensor_map_sf_kv);
@@ -254,48 +255,42 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
                 __syncwarp();
             };
             if (not prewait) load_q();
-            bool waited = not prewait;
+            // static tiles (first ring pass: no empty waits)
+            #pragma unroll
+            for (uint32_t j = 0; j < 2; ++ j) {
+                const uint32_t f = cta + j * grid;
+                const uint32_t c0 = __shfl_sync(0xffffffffu, spec, 2 * j);
+                const uint32_t c1 = __shfl_sync(0xffffffffu, spec, 2 * j + 1);
+                if (f < T) put(f, c0, 2 * f + 1 < np ? c1 : 0u, false);
+            }
+            if (prewait) { cudaGridDependencySynchronize(); load_q(); }
+            if (st and lane == 0) st[3] = gtimer();
+            // dynamic tiles, grabbed in pairs, one grab ahead
             if (dynamic) {
-                uint32_t ta = __shfl_sync(0xffffffffu, tk, 0), tb = __shfl_sync(0xffffffffu, tk, 1);
-                if (ta > tb) { const uint32_t x = ta; ta = tb; tb = x; }
-                uint32_t pg = 2 * ta + lane;
-                uint32_t ca = (lane < 4 and pg < np) ? __ldg(block_table + pg) : 0u;
-                if (st and lane == 0) st[2] = gtimer();
-                while (ta < T) {
-                    // next pair's table and a new grab, in flight while this pair issues
-                    pg = 2 * tb + lane;
-                    const uint32_t cb = (lane < 4 and pg < np) ? __ldg(block_table + pg) : 0u;
-                    uint32_t nb = 0;
-                    if (lane == 0 and tb < T) nb = atomicAdd(sched, 2u);
+                uint32_t base = __shfl_sync(0xffffffffu, grab, 0);
+                while (2 * grid + base < T) {
+                    const uint32_t f0 = 2 * grid + base;
+                    uint32_t nxt = 0;
+                    if (lane == 0) nxt = atomicAdd(sched, 2u);
+                    // lanes 0..3: pages 2f0 .. 2f0 + 3
+                    const uint32_t pg = 2 * f0 + lane;
+                    const uint32_t cc = (lane < 4 and pg < np) ? __ldg(block_table + pg) : 0u;
                     #pragma unroll
                     for (uint32_t j = 0; j < 2; ++ j) {
-                        const uint32_t c0 = __shfl_sync(0xffffffffu, ca, 2 * j);
-                        const uint32_t c1 = __shfl_sync(0xffffffffu, ca, 2 * j + 1);
-                        if (ta + j < T) put(ta + j, c0, c1);
+                        const uint32_t f = f0 + j;
+                        const uint32_t c0 = __shfl_sync(0xffffffffu, cc, 2 * j);
+                        const uint32_t c1 = __shfl_sync(0xffffffffu, cc, 2 * j + 1);
+                        if (f < T) put(f, c0, c1, true);
                     }
-                    if (not waited and k >= 2) { cudaGridDependencySynchronize(); load_q(); waited = true; }
-                    ta = tb; ca = cb;
-                    tb = tb < T ? __shfl_sync(0xffffffffu, nb, 0) : T;
+                    base = __shfl_sync(0xffffffffu, nxt, 0);
                 }
             } else {
-                if (st and lane == 0) st[2] = gtimer();
-                for (uint32_t f = cta, j = 0; f < T; f += grid, ++ j) {
-                    uint32_t c0, c1;
-                    if (j < 2) {
-                        c0 = __shfl_sync(0xffffffffu, spec, 2 * j);
-                        c1 = __shfl_sync(0xffffffffu, spec, 2 * j + 1);
-                    } else {
-                        const uint32_t pg = 2 * f + lane;
-                        const uint32_t cc = (lane < 2 and pg < np) ? __ldg(block_table + pg) : 0u;
-                        c0 = __shfl_sync(0xffffffffu, cc, 0);
-                        c1 = __shfl_sync(0xffffffffu, cc, 1);
-                    }
-                    put(f, c0, 2 * f + 1 < np ? c1 : 0u);
-                    if (not waited and k >= 2) { cudaGridDependencySynchronize(); load_q(); waited = true; }
+                for (uint32_t f = cta + 2 * grid; f < T; f += grid) {
+                    const uint32_t pg = 2 * f + lane;
+                    const uint32_t cc = (lane < 2 and pg < np) ? __ldg(block_table + pg) : 0u;
+                    put(f, __shfl_sync(0xffffffffu, cc, 0), __shfl_sync(0xffffffffu, cc, 1), true);
                 }
             }
-            if (not waited) { cudaGridDependencySynchronize(); load_q(); }
-            if (st and lane == 0) st[3] = gtimer();
             // two sentinels (one per math pair; the MMA warp stops at the first)
             #pragma unroll
             for (uint32_t j = 0; j < 2; ++ j) {
