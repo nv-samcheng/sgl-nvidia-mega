@@ -79,5 +79,5 @@ def install() -> bool:
 
     _profile_single_kernel._h94 = True
     cls._profile_single_kernel = _profile_single_kernel
-    logger.info("H94: FlashInfer autotune profiling runs on a side stream (%s=1)", ENV)
+    logger.warning("H94: FlashInfer autotune profiling runs on a side stream (%s=1)", ENV)
     return True
