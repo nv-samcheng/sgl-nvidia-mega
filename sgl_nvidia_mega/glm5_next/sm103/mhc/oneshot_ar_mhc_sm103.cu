@@ -45,6 +45,7 @@ struct ClusterMode {
     int max_active = 0;
     int rpc_max_m = 0;     // H35: multi-row cluster kernel ceiling (0 = off)
     int max_active_rpc = 0;
+    int max_active_ws = 0;  // H48: co-resident clusters of the WS (<= 128 regs) kernel
 };
 static ClusterMode g_cl;
 
@@ -65,7 +66,11 @@ static void cluster_mode_init() {
     const int push = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL", 0);
     // H41: SGLANG_NVIDIA_MEGA_ARMHC_LOWREG=1 caps the RPC=1 cluster kernel at 128 regs (needs EARLY_PDL=1; tails 0/1).
     const int lowreg = env_int("SGLANG_NVIDIA_MEGA_ARMHC_LOWREG", 0);
-    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0) | (lowreg ? 16 : 0);
+    // H48: SGLANG_NVIDIA_MEGA_ARMHC_LOWREG=2 = warp-specialized PUSH tail at <= 128 regs, no spill (needs
+    // EARLY_PDL=1 and PUSH_TAIL=1; bit-identical to PUSH_TAIL=1). Its co-resident cluster count (up to 2 CTAs
+    // per SM) also bounds the RPC=1 M (CLUSTER_MAX_M may then go above 7).
+    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0) | (lowreg == 1 ? 16 : 0) |
+                 (lowreg == 2 ? 32 : 0);
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
@@ -73,6 +78,11 @@ static void cluster_mode_init() {
 static void cluster_prepare(int world_size) {
     g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
     g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size);
+    {
+        const int cv = env_int("SGLANG_NVIDIA_MEGA_ARMHC_WS_CARVEOUT", -1);
+        if (cv >= 0 && oneshot_ar_mhc::set_ws_carveout(cv) != cudaSuccess) cudaGetLastError();
+    }
+    g_cl.max_active_ws = (g_cl.max_active > 0) ? oneshot_ar_mhc::max_active_clusters_ws(world_size) : 0;
     g_cl.prepared_ws = world_size;
 }
 
@@ -113,6 +123,8 @@ static int cluster_rpc(int M, int world_size, bool use_pdl, int64_t splits_k_ove
     }
     // One 16-CTA cluster per row: rows beyond the co-resident cluster count would serialize.
     if (M <= g_cl.max_m && g_cl.max_active > 0 && M <= g_cl.max_active) return 1;
+    // H48: the WS kernel (flags bit5 with PUSH + early PDL) co-resides 2 CTAs per SM.
+    if ((g_cl.flags & 38) == 38 && M <= g_cl.max_m && g_cl.max_active_ws > 0 && M <= g_cl.max_active_ws) return 1;
     if (M <= g_cl.rpc_max_m && g_cl.max_active_rpc > 0) {
         const int rpc = (M + g_cl.max_active_rpc - 1) / g_cl.max_active_rpc;
         if (rpc >= 2 && rpc <= 4) return rpc;
@@ -183,6 +195,22 @@ std::vector<int64_t> set_ar_mhc_cluster_rpc(int64_t rpc_max_m) {
 // H35: rows per cluster the dispatch picks for M (0 = not the cluster path).
 int64_t ar_mhc_cluster_rpc_for(int64_t m, int64_t world_size, bool use_pdl) {
     return cluster_rpc(static_cast<int>(m), static_cast<int>(world_size), use_pdl, 0);
+}
+
+// H48: {max_active (RPC=1 kernels), max_active_ws (WS kernel)} for world_size (prepares it).
+std::vector<int64_t> ar_mhc_cluster_max_active(int64_t world_size) {
+    cluster_mode_init();
+    if (g_cl.prepared_ws != static_cast<int>(world_size)) cluster_prepare(static_cast<int>(world_size));
+    return {g_cl.max_active, g_cl.max_active_ws};
+}
+
+// H48: preferred smem carveout (%) of the WS kernels (-1 = driver default); returns {max_active, max_active_ws}
+// re-queried after the change. Env SGLANG_NVIDIA_MEGA_ARMHC_WS_CARVEOUT applies it at first prepare.
+std::vector<int64_t> set_ar_mhc_ws_carveout(int64_t pct, int64_t world_size) {
+    cluster_mode_init();
+    TORCH_CHECK(oneshot_ar_mhc::set_ws_carveout(static_cast<int>(pct)) == cudaSuccess, "set_ws_carveout failed");
+    if (world_size == 2 || world_size == 4) cluster_prepare(static_cast<int>(world_size));
+    return {g_cl.max_active, g_cl.max_active_ws};
 }
 
 // H41: register/smem/local attributes of the cluster kernel variants (see cluster_func_attrs_wd).
@@ -576,6 +604,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_ar_mhc_next_comb_flags", &set_ar_mhc_next_comb_flags, "opt/ar-mhc: deferred-Sinkhorn flags for the next boundary launch");
     m.def("ar_mhc_cluster_will_run", &ar_mhc_cluster_will_run, "opt/ar-mhc: (m, world_size, use_pdl) -> cluster path taken");
     m.def("finalize_raw_comb", &finalize_raw_comb, "opt/ar-mhc: raw comb logits -> Sinkhorn comb");
+    m.def("set_ar_mhc_ws_carveout", &set_ar_mhc_ws_carveout, "H48: (pct, world_size) -> [max_active, max_active_ws]");
+    m.def("ar_mhc_cluster_max_active", &ar_mhc_cluster_max_active, "H48: (world_size) -> [max_active, max_active_ws]");
     m.def("ar_mhc_cluster_func_attrs", &ar_mhc_cluster_func_attrs, "H41: (world_size, deferred_mode) -> regs/smem/local of the cluster variants");
     m.def("get_ar_mhc_prof", &get_ar_mhc_prof, "opt/ar-mhc phase profiler table (needs -DARMHC_PROF)");
     m.def("set_ar_mhc_cluster_rpc", &set_ar_mhc_cluster_rpc, "H35: (rpc_max_m) -> [rpc_max_m, max_active_rpc]");
