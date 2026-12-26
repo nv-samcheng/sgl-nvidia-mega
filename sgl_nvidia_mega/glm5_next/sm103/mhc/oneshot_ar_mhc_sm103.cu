@@ -63,7 +63,9 @@ static void cluster_mode_init() {
     // H41: SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL=1 (bit-identical DSMEM push tail) or =2 (SPREAD tail: combine +
     // RMSNorm spread over the cluster; RMSNorm sum-of-squares order differs, Q2). Default 0 (off). RPC=1 only.
     const int push = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PUSH_TAIL", 0);
-    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0);
+    // H41: SGLANG_NVIDIA_MEGA_ARMHC_LOWREG=1 caps the RPC=1 cluster kernel at 128 regs (needs EARLY_PDL=1; tails 0/1).
+    const int lowreg = env_int("SGLANG_NVIDIA_MEGA_ARMHC_LOWREG", 0);
+    g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0) | (lowreg ? 16 : 0);
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
@@ -181,6 +183,16 @@ std::vector<int64_t> set_ar_mhc_cluster_rpc(int64_t rpc_max_m) {
 // H35: rows per cluster the dispatch picks for M (0 = not the cluster path).
 int64_t ar_mhc_cluster_rpc_for(int64_t m, int64_t world_size, bool use_pdl) {
     return cluster_rpc(static_cast<int>(m), static_cast<int>(world_size), use_pdl, 0);
+}
+
+// H41: register/smem/local attributes of the cluster kernel variants (see cluster_func_attrs_wd).
+std::vector<int64_t> ar_mhc_cluster_func_attrs(int64_t world_size, int64_t deferred_mode) {
+    if (world_size == 2) {
+        return deferred_mode == 2 ? oneshot_ar_mhc::cluster_func_attrs_wd<2, 2>()
+             : deferred_mode == 1 ? oneshot_ar_mhc::cluster_func_attrs_wd<2, 1>() : oneshot_ar_mhc::cluster_func_attrs_wd<2, 0>();
+    }
+    return deferred_mode == 2 ? oneshot_ar_mhc::cluster_func_attrs_wd<4, 2>()
+         : deferred_mode == 1 ? oneshot_ar_mhc::cluster_func_attrs_wd<4, 1>() : oneshot_ar_mhc::cluster_func_attrs_wd<4, 0>();
 }
 
 // opt/ar-mhc phase profiler readout ([64, 32] int64: globaltimer ns 0..15, clock64 16..31 per step & 63).
@@ -564,6 +576,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_ar_mhc_next_comb_flags", &set_ar_mhc_next_comb_flags, "opt/ar-mhc: deferred-Sinkhorn flags for the next boundary launch");
     m.def("ar_mhc_cluster_will_run", &ar_mhc_cluster_will_run, "opt/ar-mhc: (m, world_size, use_pdl) -> cluster path taken");
     m.def("finalize_raw_comb", &finalize_raw_comb, "opt/ar-mhc: raw comb logits -> Sinkhorn comb");
+    m.def("ar_mhc_cluster_func_attrs", &ar_mhc_cluster_func_attrs, "H41: (world_size, deferred_mode) -> regs/smem/local of the cluster variants");
     m.def("get_ar_mhc_prof", &get_ar_mhc_prof, "opt/ar-mhc phase profiler table (needs -DARMHC_PROF)");
     m.def("set_ar_mhc_cluster_rpc", &set_ar_mhc_cluster_rpc, "H35: (rpc_max_m) -> [rpc_max_m, max_active_rpc]");
     m.def("ar_mhc_cluster_rpc_for", &ar_mhc_cluster_rpc_for, "H35: (m, world_size, use_pdl) -> rows per cluster");

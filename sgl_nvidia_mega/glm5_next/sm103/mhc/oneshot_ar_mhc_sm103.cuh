@@ -24,6 +24,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include <vector>
 
 namespace oneshot_ar_mhc {
 
@@ -1513,8 +1514,8 @@ __device__ __forceinline__ void oneshot_cluster_spread_tail(
 //                summed in CTA order 0..15; every CTA normalizes and stores its own 256 outputs. Only the
 //                RMSNorm sum-of-squares order differs from KERNEL 3 (it is 1 ulp-level in inv_rms).
 template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger,
-          int kTail = 0>
-__global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
+          int kTail = 0, int kMinBlk = 1>
+__global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
     static_assert(kWorldSize == 2 || kWorldSize == 4);
     const int tid = threadIdx.x;   // 0..255
@@ -2068,16 +2069,18 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_kernel(
     cluster_wait_acquire();
 }
 
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0>
+// kMinBlk = 2 (H41 LOWREG, flags bit4): __launch_bounds__(256, 2) caps the kernel at 128 regs/thread so a
+// co-resident persistent layer CTA fits beside a boundary CTA (H33 fix 2). Same code, same numerics.
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1>
 inline cudaError_t set_cluster_attr() {
     return cudaFuncSetAttribute(
-        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail>,
+        oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk>,
         cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
 }
 
-template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0>
+template <int kWorldSize, int kDeferredMode, bool kFastSinkhorn, bool kEarlyTrigger, int kTail = 0, int kMinBlk = 1>
 inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t stream) {
-    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail>;
+    auto kern = oneshot_ar_mhc_cluster_kernel<kWorldSize, 20, kDeferredMode, kFastSinkhorn, kEarlyTrigger, kTail, kMinBlk>;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(kClCtas, p.M, 1);
     cfg.blockDim = dim3(kClThreads, 1, 1);
@@ -2101,6 +2104,10 @@ inline cudaError_t launch_cluster_impl(const OneshotArMhcParams& p, cudaStream_t
 inline cudaError_t launch_oneshot_ar_mhc_cluster(
     const OneshotArMhcParams& p, int world_size, int flags, cudaStream_t stream, int deferred_mode) {
 #define CL_DISPATCH_F(W, D)                                                              \
+    if ((flags & 16) && (flags & 2)) {                                                   \
+        return (flags & 4) ? launch_cluster_impl<W, D, false, true, 1, 2>(p, stream)     \
+                           : launch_cluster_impl<W, D, false, true, 0, 2>(p, stream);    \
+    }                                                                                    \
     if (flags & 8) {                                                                     \
         return (flags & 2) ? launch_cluster_impl<W, D, false, true, 2>(p, stream)        \
                            : launch_cluster_impl<W, D, false, false, 2>(p, stream);      \
@@ -2140,7 +2147,28 @@ inline cudaError_t set_cluster_attr_wd() {
     if ((e = set_cluster_attr<W, D, false, true, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, false, 2>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<W, D, false, true, 2>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true, 0, 2>()) != cudaSuccess) return e;
+    if ((e = set_cluster_attr<W, D, false, true, 1, 2>()) != cudaSuccess) return e;
     return set_cluster_attr<W, D, true, true>();
+}
+
+// H41: {numRegs, staticSmem, localBytes} of the served-config (16-lane, early PDL) cluster kernels at world size W,
+// deferred mode D: [tail 0, tail 1, tail 2, tail 0 lowreg, tail 1 lowreg].
+template <int W, int D>
+inline std::vector<int64_t> cluster_func_attrs_wd() {
+    std::vector<int64_t> out;
+    auto add = [&](const void* f) {
+        cudaFuncAttributes a{};
+        if (cudaFuncGetAttributes(&a, f) != cudaSuccess) { cudaGetLastError(); out.insert(out.end(), {-1, -1, -1}); return; }
+        out.push_back(a.numRegs); out.push_back(static_cast<int64_t>(a.sharedSizeBytes));
+        out.push_back(static_cast<int64_t>(a.localSizeBytes));
+    };
+    add(reinterpret_cast<const void*>(oneshot_ar_mhc_cluster_kernel<W, 20, D, false, true, 0, 1>));
+    add(reinterpret_cast<const void*>(oneshot_ar_mhc_cluster_kernel<W, 20, D, false, true, 1, 1>));
+    add(reinterpret_cast<const void*>(oneshot_ar_mhc_cluster_kernel<W, 20, D, false, true, 2, 1>));
+    add(reinterpret_cast<const void*>(oneshot_ar_mhc_cluster_kernel<W, 20, D, false, true, 0, 2>));
+    add(reinterpret_cast<const void*>(oneshot_ar_mhc_cluster_kernel<W, 20, D, false, true, 1, 2>));
+    return out;
 }
 
 inline int prepare_cluster_path(int world_size) {
