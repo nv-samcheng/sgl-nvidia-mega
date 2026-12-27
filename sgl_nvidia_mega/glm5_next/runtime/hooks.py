@@ -39,6 +39,8 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
     mega_nvfp4_moe_handback_reason,
 )
 
+_H124_ROWSEL = os.environ.get("SGLANG_OPT_H124_ROWSEL", "0").strip() not in ("", "0")
+
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
     "kernels/ops/gemm/cutedsl_bf16_gemm.py": (
@@ -2118,6 +2120,26 @@ def _around_stage_boundary_finish(
         sel = compute_draft_extend_select_index(forward_batch)
         if sel is not None and sel.numel() > 0:
             did_prune = False
+            # H124 (SGLANG_OPT_H124_ROWSEL=1): partial + residual rows in one launch (bit-identical copies).
+            rs = getattr(forward_batch, "residual_stream", None)
+            part = getattr(hidden_states, "partial", None)
+            if (
+                _H124_ROWSEL
+                and isinstance(part, torch.Tensor)
+                and not isinstance(hidden_states, torch.Tensor)
+                and sel.numel() < part.shape[0]
+                and rs is not None
+                and isinstance(rs.residual, torch.Tensor)
+                and rs.residual.shape[0] == part.shape[0]
+            ):
+                from sgl_nvidia_mega.glm5_next.sm103.draft.h124_rowsel import gather_rows2
+
+                got = gather_rows2(part, rs.residual, sel)
+                if got is not None:
+                    hidden_states = dataclasses.replace(hidden_states, partial=got[0])
+                    rs.residual = got[1]
+                    _record_invocation("draft_rowselect")
+                    return original(self, hidden_states, forward_batch, *args, **kwargs)
             if (
                 isinstance(hidden_states, torch.Tensor)
                 and sel.numel() < hidden_states.shape[0]
