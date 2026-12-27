@@ -381,19 +381,13 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
             ranges = l2_prefetch.head_ranges(spans, cfg["budget"])
         else:
             ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
-        h151_pending = False
         if point == "attn" and not getattr(module, "is_linear_attn", False) and _h151_on():
-            code = _h151_code_ranges()
-            if code is None:
-                h151_pending = True  # the top-k module is not loaded yet: rebuild this plan next eager call
-            elif code:
-                _H151.setdefault("keys", set()).add(key)
+            _H151.setdefault("keys", set()).add(key)  # a DSA layer: gets the top-k code prefetch once resolved
         if cfg["issuer"] != "legacy":
             ranges = l2_prefetch.FastPlan(ranges, torch.device("cuda", torch.cuda.current_device()))
             if ranges.n == 0:
                 ranges = []
-        if not h151_pending:
-            _PF_PLANS[key] = ranges
+        _PF_PLANS[key] = ranges
     if not ranges:
         return
     pf = _pf_prefetcher(torch.device("cuda", torch.cuda.current_device()))
@@ -401,7 +395,7 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
         return
     pf.issue(ranges)
     _record_invocation("l2_prefetch")
-    if key in _H151.get("keys", ()):
+    if key in _H151.get("keys", ()) and _h151_ready():
         # H151: the top-k code lines, per-line prefetch.global.L2::evict_last (legacy issuer), after the
         # weights on the same side stream (~20 us before the top-k; evict_last keeps them through the
         # layer's weight stream: H151 p2 t5 arm D)
@@ -446,6 +440,20 @@ def _h151_init() -> None:
         logger.warning("H151 code prefetch: sanitizer init failed (%s); off", e)
 
 
+def _h151_ready() -> bool:
+    """True once the top-k code ranges are known. Resolution runs on eager calls only (never inside a capture);
+    a capture that happens before it gets no code prefetch (logged)."""
+    code = _H151.get("ranges")
+    if code is None:
+        if torch.cuda.is_current_stream_capturing():
+            if not _H151.get("cap_warned"):
+                _H151["cap_warned"] = True
+                logger.warning("H151 code prefetch: a graph capture began before the top-k range was resolved")
+            return False
+        code = _h151_code_ranges()
+    return bool(code)
+
+
 def _h151_code_ranges() -> Optional[list]:
     """The top-k code Ranges, or None while the module is not loaded yet (the caller retries)."""
     if "ranges" in _H151:
@@ -461,9 +469,14 @@ def _h151_code_ranges() -> Optional[list]:
     found = codepf.ranges(must)
     if not found:
         _H151["tries"] = _H151.get("tries", 0) + 1
-        if _H151["tries"] < 64:
+        if _H151["tries"] in (1, 64):
+            logger.info("H151 code prefetch: top-k not resolved yet (try %d, modules %s, candidates %s, errors %s)",
+                        _H151["tries"], codepf.stats(), codepf.candidates("topk_small_batch_cluster_kernel")[:8],
+                        codepf.last_errors()[:4])
+        if _H151["tries"] < 4096:
             return None
-        logger.warning("H151 code prefetch: top-k kernel not found after %d tries (%s); off", _H151["tries"], codepf.stats())
+        logger.warning("H151 code prefetch: top-k kernel not found after %d tries (%s, %s); off", _H151["tries"],
+                       codepf.stats(), codepf.last_errors()[:4])
         codepf.stop()
         _H151["ranges"] = []
         return []

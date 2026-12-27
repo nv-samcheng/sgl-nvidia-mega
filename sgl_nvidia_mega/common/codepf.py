@@ -11,6 +11,7 @@ import ctypes, hashlib, os, struct, subprocess, tempfile, threading
 CS = os.environ.get("H151_SANITIZER_DIR", "/usr/local/cuda/compute-sanitizer")
 CUDA_INC = os.environ.get("H151_CUDA_INC", "/usr/local/cuda/include")
 SHIM = r'''
+#include <cuda.h>
 #include <sanitizer.h>
 #include <string.h>
 #include <stdlib.h>
@@ -37,7 +38,15 @@ int h151_nmod(void) { return nm; }
 int h151_nseen(void) { return nseen; }
 const char* h151_cubin(int i, size_t* sz) { *sz = sizes[i]; return cubins[i]; }
 int h151_pc(int i, const char* name, unsigned long long* pc, unsigned long long* size) {
-  uint64_t p = 0, s = 0; int r = (int)sanitizerGetFunctionPcAndSize(mods[i], name, &p, &s); *pc = p; *size = s; return r;
+  uint64_t p = 0, s = 0; int r = (int)sanitizerGetFunctionPcAndSize(mods[i], name, &p, &s);
+  if (r != SANITIZER_SUCCESS || !p) {
+    /* CUDA lazy loading: the module is loaded but this function is not until its first launch or a
+       cuModuleGetFunction; load it (no launch, no state change) and ask again. */
+    CUfunction f; int g = (int)cuModuleGetFunction(&f, mods[i], name);
+    p = 0; s = 0; r = (int)sanitizerGetFunctionPcAndSize(mods[i], name, &p, &s);
+    if (r == SANITIZER_SUCCESS && !p) r = 1000 + g;
+  }
+  *pc = p; *size = s; return r;
 }
 int h151_stop(void) {
   int r = (int)sanitizerUnsubscribe(sh);
@@ -62,7 +71,7 @@ def _build() -> ctypes.CDLL:
             f.write(SHIM)
         tmp = so + f".{os.getpid()}"
         subprocess.check_call(["gcc", "-O2", "-shared", "-fPIC", "-o", tmp, src, f"-I{CS}/include", f"-I{CUDA_INC}",
-                               f"-L{CS}", "-lsanitizer-public", f"-Wl,-rpath,{CS}"])
+                               f"-L{CS}", "-lsanitizer-public", "-lcuda", f"-Wl,-rpath,{CS}"])
         os.replace(tmp, so)
     lib = ctypes.CDLL(so)
     lib.h151_init.argtypes = [ctypes.c_char_p]
@@ -107,21 +116,41 @@ def _elf_funcs(buf: bytes):
     return out
 
 
+_cands: dict = {}
+_last_err: list = []
+
+
 def ranges(must: list[str], must_not: list[str] | None = None):
-    """[(name, pc, size)] of loaded functions whose mangled name contains every string of ``must``."""
+    """[(name, pc, size)] of loaded functions whose mangled name contains every string of ``must``.
+    Each cubin's symbol table is parsed once (cheap retries while waiting for the module)."""
     if _lib is None or _stopped:
         return []
     res = []
+    _last_err.clear()
     for i in range(_lib.h151_nmod()):
-        sz = ctypes.c_size_t(0)
-        p = _lib.h151_cubin(i, ctypes.byref(sz))
-        buf = ctypes.string_at(p, sz.value)
-        for name in _elf_funcs(buf):
+        names = _cands.get(i)
+        if names is None:
+            sz = ctypes.c_size_t(0)
+            p = _lib.h151_cubin(i, ctypes.byref(sz))
+            names = _cands[i] = _elf_funcs(ctypes.string_at(p, sz.value))
+        for name in names:
             if all(m in name for m in must) and not any(m in name for m in (must_not or [])):
                 pc, size = ctypes.c_ulonglong(0), ctypes.c_ulonglong(0)
-                if _lib.h151_pc(i, name.encode(), ctypes.byref(pc), ctypes.byref(size)) == 0 and pc.value:
+                rc = _lib.h151_pc(i, name.encode(), ctypes.byref(pc), ctypes.byref(size))
+                if rc == 0 and pc.value:
                     res.append((name, pc.value, size.value))
+                else:
+                    _last_err.append((name[:120], rc))
     return res
+
+
+def candidates(sub: str):
+    """Names (truncated) of copied-cubin functions containing ``sub``: diagnostics."""
+    return [n[:160] for names in _cands.values() for n in names if sub in n]
+
+
+def last_errors():
+    return list(_last_err)
 
 
 def stop() -> int:
