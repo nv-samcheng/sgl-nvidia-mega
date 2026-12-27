@@ -269,11 +269,20 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
     self.step_cuda_graph_runner = EagleStepCudaGraphRunner(self)
 
 
+def _h137_flush_pending():
+    try:
+        from sglang.srt.speculative import h137_glue
+    except ImportError:
+        return
+    h137_glue.flush_pending()
+
+
 def around_forward_batch_generation(
     original, self, batch, on_publish=None, pp_proxy_tensors=None
 ):
     runner = getattr(self, "step_cuda_graph_runner", None)
     if runner is None or batch.forward_mode.is_extend() or batch.is_extend_in_batch:
+        _h137_flush_pending()
         return original(self, batch, on_publish, pp_proxy_tensors)
     from sgl_nvidia_mega.spec_step.runner import MAMBA_TRACK_PREPARED_ATTR
 
@@ -284,6 +293,9 @@ def around_forward_batch_generation(
         )
         if out is not None:
             return out
+        # try_replay flushed its own deferrals on every path that returns None; an early
+        # return before it took them (worker call in progress, runner disabled) leaves them here.
+        _h137_flush_pending()
         return original(self, batch, on_publish, pp_proxy_tensors)
     finally:
         # The prepared-slots flag belongs to this one step. It is not a ScheduleBatch

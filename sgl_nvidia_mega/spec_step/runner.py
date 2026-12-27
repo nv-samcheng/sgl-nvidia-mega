@@ -488,6 +488,15 @@ def _holders(batch: ScheduleBatch) -> Dict[str, Any]:
     }
 
 
+def _h137_take():
+    """H137: this step's deferred input ops (sglang h137_glue), or None."""
+    try:
+        from sglang.srt.speculative import h137_glue
+    except ImportError:
+        return None
+    return h137_glue.take() or None
+
+
 # H79 (sglang/srt/speculative/h79_glue.py): runtime A/B switch file, and the prelude that also
 # does the mamba-track gather (needs the H44 prelude: H27 host ints + fused input copy).
 _H79_AB = bool(os.environ.get("SGLANG_OPT_H79_AB_FILE", ""))
@@ -721,6 +730,13 @@ class EagleStepCudaGraphRunner:
             tp_group.pynccl_comm is not None
         )
         self._stream = get_stream(_CAPTURE_STREAM_NAME)
+        try:
+            from sglang.srt.speculative import h137_glue
+
+            # H137: the step graph's prelude consumes the deferred input ops.
+            h137_glue.set_fold_consumer(True)
+        except ImportError:
+            pass
         logger.info(
             "Speculative step CUDA graph enabled: each decode step is captured "
             "at its first eligible use (batch size <= %d).",
@@ -968,6 +984,7 @@ class EagleStepCudaGraphRunner:
 
     def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
+        self._h137_folds = _h137_take()
         if _H88_STAMP:
             from sglang.srt.speculative import h88_glue
 
@@ -1049,11 +1066,19 @@ class EagleStepCudaGraphRunner:
         )
 
     def _h79_flush(self) -> None:
+        self._h137_flush()
         pending, self._h79_pending = self._h79_pending, None
         if pending is not None:
             from sglang.srt.speculative import h79_glue
 
             h79_glue.flush(pending)
+
+    def _h137_flush(self) -> None:
+        folds, self._h137_folds = getattr(self, "_h137_folds", None), None
+        if folds:
+            from sglang.srt.speculative import h137_glue
+
+            h137_glue.flush(folds)
 
     @staticmethod
     def _prepare_mamba_track(batch: ScheduleBatch) -> None:
@@ -1525,11 +1550,65 @@ class EagleStepCudaGraphRunner:
             sim_loaded = True
             pending, self._h79_pending = self._h79_pending, None
             h79_done = False
+            folds, self._h137_folds = getattr(self, "_h137_folds", None), None
             if pending is not None:
                 from sglang.srt.speculative import h79_glue
 
                 gi = [i for i, t in enumerate(live_inputs) if t is pending.out]
-                if len(gi) == 1:
+                fold_at = {}
+                if folds:
+                    for f in folds:
+                        hits = [i for i, t in enumerate(live_inputs) if t is f.out]
+                        if len(hits) != 1 or hits[0] in fold_at or (gi and hits[0] == gi[0]):
+                            fold_at = None
+                            break
+                        fold_at[hits[0]] = f
+                if len(gi) == 1 and folds and fold_at is not None:
+                    # H137: the deferred seq-lens gather and bonus cast in the same launch.
+                    from sglang.srt.speculative import h137_glue
+
+                    keep = [i for i in range(len(live_inputs)) if i != gi[0] and i not in fold_at]
+                    c_dst = [step.static_inputs[i] for i in keep]
+                    c_src = [live_inputs[i] for i in keep]
+                    gathers = []
+                    for i, f in fold_at.items():
+                        if f.idx is None:
+                            # converting copy into the static input and into the live tensor
+                            c_dst += [step.static_inputs[i], f.out]
+                            c_src += [f.src, f.src]
+                        else:
+                            gathers.append((f.src, f.idx, step.static_inputs[i], f.out))
+                    if gathers:
+                        h79_done = h137_glue.prelude(
+                            c_dst, c_src, (step.sim_accept_len,), ((value,),),
+                            pending, step.static_inputs[gi[0]], gathers,
+                        )
+                    else:
+                        h79_done = h79_glue.prelude(
+                            c_dst, c_src, (step.sim_accept_len,), ((value,),),
+                            pending, step.static_inputs[gi[0]],
+                        )
+                    if h79_done:
+                        folds = None
+                        if h137_glue.CHECK:
+                            h137_glue.check_prelude(fold_at, step.static_inputs)
+                    else:
+                        h137_glue.flush(folds)
+                        folds = None
+                        h79_done = h79_glue.prelude(
+                            [step.static_inputs[i] for i in range(len(live_inputs)) if i != gi[0]],
+                            [live_inputs[i] for i in range(len(live_inputs)) if i != gi[0]],
+                            (step.sim_accept_len,),
+                            ((value,),),
+                            pending,
+                            step.static_inputs[gi[0]],
+                        )
+                elif len(gi) == 1:
+                    if folds:
+                        from sglang.srt.speculative import h137_glue
+
+                        h137_glue.flush(folds)
+                        folds = None
                     keep = [i for i in range(len(live_inputs)) if i != gi[0]]
                     h79_done = h79_glue.prelude(
                         [step.static_inputs[i] for i in keep],
@@ -1552,6 +1631,12 @@ class EagleStepCudaGraphRunner:
                 if not h79_done:
                     # Not applicable: the stock gather first, then H44's path below.
                     h79_glue.flush(pending)
+            if folds:
+                # H137: not folded (no H79 prelude here): the stock ops before the copies.
+                from sglang.srt.speculative import h137_glue
+
+                h137_glue.flush(folds)
+                folds = None
             if h79_done:
                 path = "h79_prelude"
             elif h44_glue.small_copy_with_ints(
