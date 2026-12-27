@@ -75,6 +75,11 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
+    from sgl_nvidia_mega.spec_step import h94_envkey
+
+    if h94_envkey.enabled():
+        # H94: on-disk compile caches keyed by the switch set (a warm server with other switches crashed).
+        h94_envkey.apply()
     from sgl_nvidia_mega.spec_step import h94_fi_stream
 
     if h94_fi_stream.enabled():
