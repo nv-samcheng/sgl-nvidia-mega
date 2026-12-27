@@ -399,6 +399,9 @@ class MegaMoeFlashRuntime:
         self.bal = _env_choice(MOE_BAL_ENV, (0, 1, 2, 3))
         self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
         self.xpre = _env_flag(MOE_XPRE_ENV) and self.fuse_quant and self.fast_pack
+        # H127 engine bits (engine_flash h127): 8 PREG (per-unit g1/gs2/g2 SMEM table), 32 NOEND (no trailing
+        # cluster barrier); default 0 = the served engine. e.g. SGLANG_NVIDIA_MEGA_MOE_H127=40
+        self.h127 = int(os.environ.get("SGLANG_NVIDIA_MEGA_MOE_H127", "0") or 0)
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )
@@ -515,6 +518,7 @@ class MegaMoeFlashRuntime:
             int(self.bal),
             int(self.depth),
             bool(xpre),
+            int(self.h127),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -544,6 +548,7 @@ class MegaMoeFlashRuntime:
                     bal=key[9],
                     depth=key[10],
                     xpre=key[11],
+                    h127=key[12],
                     trace_addr=(
                         self.union_dump.tbuf.data_ptr()
                         if (self.union_dump is not None and self.union_dump.trace)
