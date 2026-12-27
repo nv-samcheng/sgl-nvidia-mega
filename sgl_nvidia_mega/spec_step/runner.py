@@ -1315,7 +1315,30 @@ class EagleStepCudaGraphRunner:
                 finally:
                     target_worker.sampling_barrier = barrier
                 h79_ring = False
-                if switches.enabled("SGLANG_OPT_H79_RING"):
+                h137_published = False
+                target = getattr(self, "_h44_publish_target", None)
+                if (
+                    switches.enabled("SGLANG_OPT_H79_RING")
+                    and target is not None
+                    and isinstance(capture_batch.req_pool_indices, torch.Tensor)
+                ):
+                    from sglang.srt.speculative import h137_glue
+
+                    if h137_glue.ring_publish_on():
+                        # H137: ring commit + the H44 seq-lens publish in one launch (same
+                        # stores, same order on the graph's stream).
+                        h79_ring = h137_published = h137_glue.ring_commit_publish(
+                            ring_next_token_ids,
+                            ring_accept_lens,
+                            ring_slot,
+                            result.next_token_ids,
+                            result.accept_lens,
+                            _OUTPUT_RING_SIZE,
+                            target[0].new_seq_lens_buf,
+                            capture_batch.req_pool_indices,
+                            result.new_seq_lens,
+                        )
+                if not h79_ring and switches.enabled("SGLANG_OPT_H79_RING"):
                     from sglang.srt.speculative import h79_glue
 
                     h79_ring = h79_glue.ring_commit(
@@ -1333,8 +1356,9 @@ class EagleStepCudaGraphRunner:
                     ring_accept_lens.index_copy_(0, ring_slot, result.accept_lens[None])
                     ring_slot.add_(1).remainder_(_OUTPUT_RING_SIZE)
                 h44_fm = None
-                target = getattr(self, "_h44_publish_target", None)
-                if target is not None and isinstance(
+                if h137_published:
+                    h44_fm = target[0]
+                elif target is not None and isinstance(
                     capture_batch.req_pool_indices, torch.Tensor
                 ):
                     # H44: the FutureMap seq-lens publish, at the end of the step as the
