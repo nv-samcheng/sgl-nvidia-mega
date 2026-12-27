@@ -664,6 +664,62 @@ if _SE_MODE not in ("alt", "early", "serial"):
     raise ValueError(f"SGLANG_NVIDIA_MEGA_SE_MODE must be alt|early|serial, got {_SE_MODE!r}")
 
 
+# ---------------------------------------------------------------------------
+# H145 (SGLANG_NVIDIA_MEGA_H145_MOEWARM): the first MoE engine call of a forward runs ~10 us long in every
+# nsys (TP8 and TP4). Every later engine accumulates into out_fp32 lines that the previous boundary kernel has
+# just read and zeroed (L2-hot); the first one (layer 3, after the dense layers and ~650 us of draft) finds them
+# cold since the previous forward's terminal finalize. Warm them by re-zeroing the (already zero) buffer:
+#   1: on a side stream forked at the first MoE layer's FFN(L-1)->Attn(L) boundary, joined before its engine;
+#   2: on the current stream right before the first MoE launch (probe only; serial).
+# Writes zeros into a zero buffer: outputs bit-identical.
+_H145_MOEWARM = int(os.environ.get("SGLANG_NVIDIA_MEGA_H145_MOEWARM", "0") or 0)
+_H145_WARM = {"first_lid": None, "stream": None, "pending": False, "logged": False}
+
+
+def _h145_is_first_moe(layer) -> bool:
+    mlp = getattr(layer, "mlp", None)
+    if mlp is None or not hasattr(mlp, "experts"):
+        return False
+    lid = getattr(layer, "layer_id", None)
+    if not isinstance(lid, int) or lid < 1:
+        return False
+    if _H145_WARM["first_lid"] is None or lid < _H145_WARM["first_lid"]:
+        _H145_WARM["first_lid"] = lid  # the lowest MoE layer seen (the target's first; the draft's is higher)
+    return lid == _H145_WARM["first_lid"]
+
+
+def _h145_warm_fork(layer, num_rows: int) -> None:
+    if _H145_MOEWARM != 1 or num_rows <= 0 or num_rows > 32 or not _h145_is_first_moe(layer):
+        return
+    rt = get_mega_moe_flash_runtime()
+    if rt is None:
+        return
+    if _H145_WARM["stream"] is None:
+        _H145_WARM["stream"] = torch.cuda.Stream()
+    s = _H145_WARM["stream"]
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        rt.out_fp32.zero_()
+    _H145_WARM["pending"] = True
+    if not _H145_WARM["logged"]:
+        _H145_WARM["logged"] = True
+        logger.info("H145 MOEWARM=1: out_fp32 warmed on a side stream at layer %s", _H145_WARM["first_lid"])
+
+
+def _h145_warm_join(moe_module, rt, m: int) -> None:
+    if _H145_MOEWARM == 1:
+        if _H145_WARM["pending"]:
+            _H145_WARM["pending"] = False
+            torch.cuda.current_stream().wait_stream(_H145_WARM["stream"])
+    elif _H145_MOEWARM == 2 and 0 < m <= 32:
+        lid = getattr(moe_module, "layer_id", None)
+        if isinstance(lid, int) and lid >= 1:
+            if _H145_WARM["first_lid"] is None or lid < _H145_WARM["first_lid"]:
+                _H145_WARM["first_lid"] = lid
+            if lid == _H145_WARM["first_lid"]:
+                rt.out_fp32.zero_()
+
+
 def _run_mega_moe_flash(
     self,
     hidden_states: torch.Tensor,
@@ -683,6 +739,8 @@ def _run_mega_moe_flash(
     rt = get_mega_moe_flash_runtime()
     assert rt is not None
     m = int(hidden_states.shape[0])
+    if _H145_MOEWARM:
+        _h145_warm_join(self, rt, m)
     has_shared_output = (
         not skip_shared_experts
         and m > 0
@@ -1069,6 +1127,8 @@ def _around_glm5_next_decoder_layer_forward(
         if deferred is not None
         else int(hidden_states.shape[0])
     )
+    if _H145_MOEWARM == 1:
+        _h145_warm_fork(self, num_rows)
     if deferred is not None:
         # The boundary kernel is latency-bound: warm L2 with Attn(L)'s first weights meanwhile
         # (not for a persistent KDA layer: it streams its own qkvbfg weights under the boundary).
