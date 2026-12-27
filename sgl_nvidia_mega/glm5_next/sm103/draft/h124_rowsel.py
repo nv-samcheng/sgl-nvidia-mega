@@ -53,7 +53,7 @@ def gather_rows2(a: torch.Tensor, b: torch.Tensor, sel: torch.Tensor) -> Optiona
     if not ENABLED or sel.dim() != 1 or sel.dtype not in (torch.int32, torch.int64) or not sel.is_cuda:
         return None
     fa, fb = _flat(a), _flat(b)
-    if fa is None or fb is None or a.device != b.device or sel.device != a.device or a.element_size() != b.element_size():
+    if fa is None or fb is None or a.device != b.device or sel.device != a.device:
         return None
     n = sel.numel()
     oa = torch.empty((n, a.shape[1]), dtype=a.dtype, device=a.device)
