@@ -381,11 +381,19 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
             ranges = l2_prefetch.head_ranges(spans, cfg["budget"])
         else:
             ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
+        h151_pending = False
+        if point == "attn" and not getattr(module, "is_linear_attn", False) and _h151_on():
+            code = _h151_code_ranges()
+            if code is None:
+                h151_pending = True  # the top-k module is not loaded yet: rebuild this plan next eager call
+            elif code:
+                _H151.setdefault("keys", set()).add(key)
         if cfg["issuer"] != "legacy":
             ranges = l2_prefetch.FastPlan(ranges, torch.device("cuda", torch.cuda.current_device()))
             if ranges.n == 0:
                 ranges = []
-        _PF_PLANS[key] = ranges
+        if not h151_pending:
+            _PF_PLANS[key] = ranges
     if not ranges:
         return
     pf = _pf_prefetcher(torch.device("cuda", torch.cuda.current_device()))
@@ -393,6 +401,84 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
         return
     pf.issue(ranges)
     _record_invocation("l2_prefetch")
+    if key in _H151.get("keys", ()):
+        # H151: the top-k code lines, per-line prefetch.global.L2::evict_last (legacy issuer), after the
+        # weights on the same side stream (~20 us before the top-k; evict_last keeps them through the
+        # layer's weight stream: H151 p2 t5 arm D)
+        from sgl_nvidia_mega.common import l2_prefetch
+
+        l2_prefetch.prefetch(_H151["ranges"], pf.stream, use_bulk=False, max_ctas=16)
+        _record_invocation("h151_code_prefetch")
+
+
+# ---------------------------------------------------------------------------
+# H151: L2 prefetch of the DSA indexer top-k's own SASS (SGLANG_NVIDIA_MEGA_H151_CODEPF=1)
+# ---------------------------------------------------------------------------
+# The served top-k (sglang topk_v2 module, topk_small_batch_cluster_kernel<PDL, KPOOL, 16, 1>) runs once per
+# DSA layer; between two DSA layers its code is evicted from L2, and its first instructions are fetched
+# from HBM (~3 us/call at 550k, H121 K4 / H151 p2). Its code range is appended to the attn-point prefetch
+# table of every DSA layer, so the bytes reach L2 under the FFN->Attn boundary. Nothing is computed or
+# written: every result is bit-identical with it on or off. The code VA comes from the CUDA Sanitizer API
+# (common/codepf.py), subscribed at hook install and unsubscribed as soon as the range is read, i.e. before
+# any graph capture: no sanitizer callback is live while serving.
+_H151: dict[str, Any] = {}
+
+
+def _h151_on() -> bool:
+    on = _H151.get("on")
+    if on is None:
+        import os
+
+        on = os.environ.get("SGLANG_NVIDIA_MEGA_H151_CODEPF", "0").strip() not in ("", "0")
+        _H151["on"] = on
+    return on
+
+
+def _h151_init() -> None:
+    if not _h151_on() or "init" in _H151:
+        return
+    try:
+        from sgl_nvidia_mega.common import codepf
+
+        _H151["init"] = codepf.init("topk_small_batch_cluster_kernel")
+    except Exception as e:  # never fatal: the feature just stays off
+        _H151["init"] = -100
+        logger.warning("H151 code prefetch: sanitizer init failed (%s); off", e)
+
+
+def _h151_code_ranges() -> Optional[list]:
+    """The top-k code Ranges, or None while the module is not loaded yet (the caller retries)."""
+    if "ranges" in _H151:
+        return _H151["ranges"]
+    from sgl_nvidia_mega.common import codepf, l2_prefetch
+
+    if _H151.get("init", -1) != 0:
+        _H151["ranges"] = []
+        return []
+    import os
+
+    must = [m for m in os.environ.get("SGLANG_NVIDIA_MEGA_H151_FNS", "topk_small_batch_cluster_kernel,TopKModeE3ELj16ELj1E").split(",") if m]
+    found = codepf.ranges(must)
+    if not found:
+        _H151["tries"] = _H151.get("tries", 0) + 1
+        if _H151["tries"] < 64:
+            return None
+        logger.warning("H151 code prefetch: top-k kernel not found after %d tries (%s); off", _H151["tries"], codepf.stats())
+        codepf.stop()
+        _H151["ranges"] = []
+        return []
+    out = []
+    for name, pc, size in found:
+        base = pc & ~127
+        n = (size + (pc - base) + 127) & ~127
+        out.append(l2_prefetch.Range(base, n, l2_prefetch.MAX_BULK_BYTES, l2_prefetch.MAX_BULK_BYTES))
+    rc = codepf.stop()  # no sanitizer callback stays live
+    l2_prefetch.precompile(torch.cuda.current_device())  # the legacy per-line issuer (eager, outside capture)
+    _H151["ranges"] = out
+    if _is_rank0():
+        logger.info("H151 code prefetch on: %s (%d B), sanitizer unsubscribed rc=%s",
+                    [n[:90] for n, _, _ in found], sum(r.nbytes for r in out), rc)
+    return out
 
 
 def _pf_join() -> None:
@@ -2265,6 +2351,7 @@ def install_target_hooks(slots: frozenset[str]) -> None:
     if not target_slots:
         return
     _ACTIVE_SLOTS.update(target_slots)
+    _h151_init()  # H151: before the first top-k launch, so the sanitizer sees its module load
 
     if "moe_flash" in target_slots:
         _register_once(
