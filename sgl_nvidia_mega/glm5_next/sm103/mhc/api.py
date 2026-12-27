@@ -66,6 +66,11 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_PPOLL")
         name = name + "_ppoll"
+        # H123: SGLANG_NVIDIA_MEGA_ARMHC_PPOLL2=1 (with PPOLL) checks every lane before reloading the pending ones
+        # (bit-identical outputs; W8 one-way 2.95 -> 1.74 us in the 2-tray replica).
+        if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL2", "0") not in ("", "0"):
+            flags.append("-DARMHC_PPOLL2")
+            name = name + "2"
     # H106: SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL=1 instantiates every H106 option 1..15 (benchmarks); the default build
     # carries only the served ones (15, 22, 23).
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL", "0") not in ("", "0") and "ar_mhc" in name:

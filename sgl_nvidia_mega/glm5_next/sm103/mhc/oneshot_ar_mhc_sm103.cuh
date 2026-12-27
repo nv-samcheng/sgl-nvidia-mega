@@ -231,6 +231,28 @@ __device__ __forceinline__ uint4 ld_sys_u4(const uint4* addr) {
     return val;
 }
 
+// H123 PPOLL2 (-DARMHC_PPOLL2): parallel lane poll as "check every pending lane, then reload every lane still
+// holding the sentinel", instead of reloading each lane right after its own check. Same loads, same final
+// (first non-sentinel) values, same rank-order sum afterwards: bit-identical outputs. Measured on the 2-tray
+// W8 96-CTA exchange (kb-h123i lat8g xchg7): store -> seen one-way 2.95 -> 1.74 us, poll 3.46 -> 2.3 us.
+template <int kN>
+__device__ __forceinline__ void ppoll2_wait(uint4 (&rq)[kN], const uint4* base, int64_t lane_stride_u4,
+                                            uint32_t need, unsigned long long deadline_ns) {
+    PollDeadline dl;
+    while (true) {
+        #pragma unroll
+        for (int r = 0; r < kN; ++r) {
+            if (((need >> r) & 1u) && !has_sentinel_u4(rq[r])) need &= ~(1u << r);
+        }
+        if (need == 0u) break;
+        if (dl.expired(deadline_ns)) __trap();
+        #pragma unroll
+        for (int r = 0; r < kN; ++r) {
+            if ((need >> r) & 1u) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * lane_stride_u4);
+        }
+    }
+}
+
 __device__ __forceinline__ void multimem_st_sys_u4(uint4* mc_addr, uint4 val) {
     asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
                  :
@@ -1896,6 +1918,9 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                 if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
                 else rq[r] = local_u4;
             }
+#ifdef ARMHC_PPOLL2
+            ppoll2_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+#else
             {
                 PollDeadline dl;
                 bool pend = true;
@@ -1911,6 +1936,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                     if (pend && dl.expired(p.deadline_ns)) __trap();
                 }
             }
+#endif
             #pragma unroll
             for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
 #else
@@ -1958,6 +1984,9 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             uint4 rq[3];
             #pragma unroll
             for (int lane_id = 0; lane_id < 3; ++lane_id) rq[lane_id] = ld_sys_u4(p.my_buf + recv_base + lane_id * p.lane_stride_u4);
+#ifdef ARMHC_PPOLL2
+            ppoll2_wait<3>(rq, p.my_buf + recv_base, p.lane_stride_u4, 0x7u, p.deadline_ns);
+#else
             {
                 PollDeadline dl;
                 bool pend = true;
@@ -1973,6 +2002,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                     if (pend && dl.expired(p.deadline_ns)) __trap();
                 }
             }
+#endif
             #pragma unroll
             for (int lane_id = 0; lane_id < 3; ++lane_id) acc_u4_fp32(acc_x, rq[lane_id]);
 #else
@@ -3596,6 +3626,9 @@ __device__ __forceinline__ void cluster_ar_row(
             if (r != p.rank) rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
             else rq[r] = local_u4;
         }
+#ifdef ARMHC_PPOLL2
+        ppoll2_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+#else
         {
             PollDeadline dl;
             bool pend = true;
@@ -3611,6 +3644,7 @@ __device__ __forceinline__ void cluster_ar_row(
                 if (pend && dl.expired(p.deadline_ns)) __trap();
             }
         }
+#endif
         #pragma unroll
         for (int r = 0; r < 8; ++r) acc_u4_fp32(acc_x, rq[r]);
     } else {
