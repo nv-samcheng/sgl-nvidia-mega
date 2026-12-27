@@ -6,7 +6,6 @@ hooks. ``register`` adds only the hooks of the switches that are on."""
 from __future__ import annotations
 
 import logging
-import os
 import types
 
 import torch
@@ -270,26 +269,9 @@ def after_init_cuda_graphs(result, self, *args, **kwargs):
     self.step_cuda_graph_runner = EagleStepCudaGraphRunner(self)
 
 
-_H124_L2_PIN = (os.environ.get("SGLANG_OPT_H124_L2_PIN", "0").strip() or "0") != "0"
-
-
-def _h124_head(worker):
-    w = worker.target_worker.model_runner.model.lm_head.weight
-    try:
-        d = worker.draft_runner.model.lm_head.weight
-        logger.info("H124 L2 pin: draft lm_head shares the target's: %s", d.data_ptr() == w.data_ptr())
-    except Exception:
-        pass
-    return w
-
-
 def around_forward_batch_generation(
     original, self, batch, on_publish=None, pp_proxy_tensors=None
 ):
-    if _H124_L2_PIN:
-        from sglang.srt.speculative import h124_glue
-
-        h124_glue.maybe_pin(lambda: _h124_head(self))
     runner = getattr(self, "step_cuda_graph_runner", None)
     if runner is None or batch.forward_mode.is_extend() or batch.is_extend_in_batch:
         return original(self, batch, on_publish, pp_proxy_tensors)
