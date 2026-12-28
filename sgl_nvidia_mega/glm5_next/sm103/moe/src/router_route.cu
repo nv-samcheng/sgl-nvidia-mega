@@ -471,7 +471,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   if (lane_id == 0) RR_STAMP(7);
 }
 
-// H54 measurement only (SGLANG_NVIDIA_MEGA_H54_CHECK=1): compare the fused outputs (a) with the stock path's (b) on
+// H54 measurement only (SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK=1): compare the fused outputs (a) with the stock path's (b) on
 // the device, CUDA-graph safe; counters live in mapped host memory: [0] calls, [1] calls that differ, [2 + m] calls
 // at m rows.
 extern "C" __global__ void glm5_router_route_cmp(const int* __restrict__ ids_a, const float* __restrict__ w_a,

@@ -44,12 +44,12 @@ def decode_conv_weight(weight: torch.Tensor) -> torch.Tensor:
 
 # H31 (work/notes/h31-rowcost.md): TP4 verify schedules measured on GB300 in a PDL chain
 # (FI qkvbfg GEMM -> KDA -> FI o_proj, kb-h31 bench_kda.py, v4). Opt-in:
-# SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED=1 -> B=2/3 entries; =2 -> also B=1. Explicit per-B override
+# SGLANG_NVIDIA_MEGA_KDA_VERIFY_TUNED_SCHEDULES=1 -> B=2/3 entries; =2 -> also B=1. Explicit per-B override
 # for A/B: SGLANG_NVIDIA_MEGA_KDA_SCHED="2=0,8,1,4,0,0,1;3=..." (heads 16 only, every T).
 # Schedule = (early, lanes, occ, C, evict, trigger, owned_gates); every entry is bit-exact to the
 # stock one (same per-row math and reduction order; only the CTA split, launch bounds and the
 # folded g_b dot of tokens a CTA never writes differ). Keys (heads, B) or (heads, B, T).
-KDA_BATCH_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_BATCH_SCHED"
+KDA_BATCH_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_VERIFY_TUNED_SCHEDULES"
 KDA_SCHED_ENV = "SGLANG_NVIDIA_MEGA_KDA_SCHED"
 _H31_BATCH_SCHED = {
     # chain us/layer stock -> entry (v4): T=6 28.58 -> 23.33, T=5 27.44 -> 21.73. occ 1 (no

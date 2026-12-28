@@ -8,8 +8,8 @@ resource domain and keeps a copy of every loaded cubin that contains PATTERN; ra
 symbol tables and asks the sanitizer for each matching function's PC and size."""
 from __future__ import annotations
 import ctypes, hashlib, os, struct, subprocess, tempfile, threading
-CS = os.environ.get("H151_SANITIZER_DIR", "/usr/local/cuda/compute-sanitizer")
-CUDA_INC = os.environ.get("H151_CUDA_INC", "/usr/local/cuda/include")
+CS = os.environ.get("SGLANG_TOPK_CODE_PREFETCH_SANITIZER_DIR", "/usr/local/cuda/compute-sanitizer")
+CUDA_INC = os.environ.get("SGLANG_TOPK_CODE_PREFETCH_CUDA_INC", "/usr/local/cuda/include")
 SHIM = r'''
 #include <cuda.h>
 #include <sanitizer.h>

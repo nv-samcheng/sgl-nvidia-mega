@@ -161,7 +161,7 @@ PLAN: Tuple[Entry, ...] = (
 # MEASURED TP4 (one tray) entries for the per-rank shapes the calibrated plan lacked
 # (work/kbench2/bench_tp.py --tp 4, GB300 nvl72d060-T15, 2026-12-22: cold-L2 (weights rotated
 # over > 2.5x L2), 40 back-to-back calls per CUDA graph, PDL, median of 15 replays; best of
-# TGV tactics 0..28 at M=1 and M=6). Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_PROVISIONAL=1
+# TGV tactics 0..28 at M=1 and M=6). Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_SHAPES=1
 # (env name kept for recipe compatibility).
 #
 # IMPORTANT: these entries are the best *TGV* tactics, which matter only off the graph path.
@@ -177,7 +177,7 @@ PLAN: Tuple[Entry, ...] = (
 # 4096 x 4096 like the TP2 eh_proj entry above, whose default ladder picks tactic 18, the
 # measured best at M=1 and within 1% at M=6). lm_head 38720 x 4096 and KDA o_proj 4096 x 2048
 # keep their calibrated tactics (measured best within 0.3-2%).
-TP4_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_PROVISIONAL"
+TP4_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP4_SHAPES"
 TP4_PROVISIONAL: Tuple[Entry, ...] = (
     # TP4 KDA fused QKV + b/f/g (6416 x 4096): M=1 tgv18 8.85 us, M=6 tgv3 8.93 us (cuBLAS 10.6/10.2).
     Entry(
@@ -207,11 +207,11 @@ TP4_PROVISIONAL: Tuple[Entry, ...] = (
 
 
 # MEASURED TP2 (one worker on 2 GPUs) entries (work/kbench2/bench_tp.py --tp 2, same method).
-# Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_PROVISIONAL=1. Same caveat as TP4: FlashInfer
+# Off unless SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_SHAPES=1. Same caveat as TP4: FlashInfer
 # mm_bf16 beat every TGV tactic on every TP2 shape (qkvbfg 15.30/15.68 vs 16.71/16.91; MLA o_proj
 # 10.28/10.42 vs 11.85/11.90; q_b 8192x1536 4.13/4.22 vs 4.60/4.93; lm_head 85.75/88.11 vs
 # 88.58/90.43). TP2 kda_qkvbfg (12576 x 4096) keeps its calibrated tactics (within 0.2-1%).
-TP2_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_PROVISIONAL"
+TP2_PROVISIONAL_ENV = "SGLANG_NVIDIA_MEGA_GEMM_PLAN_TP2_SHAPES"
 TP2_PROVISIONAL: Tuple[Entry, ...] = (
     # TP2 MLA q_b (8192 x 1536): tgv18 4.60/4.93 us (cuBLAS 5.75/5.73).
     Entry(

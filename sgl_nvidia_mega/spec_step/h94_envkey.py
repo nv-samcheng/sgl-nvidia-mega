@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """H94: key SGLang's on-disk compile caches by the optimization switches in effect (default on;
-``SGLANG_OPT_H94_ENVKEY_CACHE=0`` turns it off).
+``SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE=0`` turns it off).
 
 Why. Two servers started one after the other in the same container with different switch sets
-(int-18i with SGLANG_OPT_H98_* and SGLANG_NVIDIA_MEGA_ARMHC_H106 on, then the same build with them
+(int-18i with SGLANG_OPT_NEXTN_DRAFT_HOP* and SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL on, then the same build with them
 off) crash the second server with ``CUDA error: an illegal instruction`` in its serving warmup.
 The order reproduces 2 of 2 (v2, v3e); the swapped order and private caches pass (v3c, v3d). A
 bisect of the cache directories (v3wA/B/C) shows that wiping ``~/.cache/sglang`` alone prevents
@@ -25,12 +25,12 @@ from __future__ import annotations
 import hashlib
 import os
 
-ENV = "SGLANG_OPT_H94_ENVKEY_CACHE"
-_APPLIED = "SGLANG_H94_ENVKEY_APPLIED"
+ENV = "SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE"
+_APPLIED = "SGLANG_SWITCH_KEYED_CACHE_APPLIED"
 PREFIXES = ("SGLANG_OPT_", "SGLANG_NVIDIA_MEGA", "K31DRAFT_", "MUSE_VR_")
-_EXCLUDED_PREFIXES = (ENV, "SGLANG_OPT_H94_DIAG", "SGLANG_OPT_H94_CANARIES", "SGLANG_OPT_H94_CHECK",
-                      "SGLANG_OPT_H94_PERIOD", "SGLANG_OPT_H94_RECAPTURE", "SGLANG_OPT_H94_SYNC",
-                      "SGLANG_OPT_H94_MEMHIST", "SGLANG_OPT_H94_HIST", "SGLANG_OPT_H94_SNAP", "SGLANG_OPT_H94_SCAN")
+_EXCLUDED_PREFIXES = (ENV, "SGLANG_OPT_STEP_GRAPH_FAULT_DIAG", "SGLANG_OPT_STEP_GRAPH_FAULT_CANARIES", "SGLANG_OPT_STEP_GRAPH_FAULT_CHECK",
+                      "SGLANG_OPT_STEP_GRAPH_FAULT_PERIOD", "SGLANG_OPT_STEP_GRAPH_FAULT_RECAPTURE", "SGLANG_OPT_STEP_GRAPH_FAULT_SYNC",
+                      "SGLANG_OPT_STEP_GRAPH_FAULT_MEMHIST", "SGLANG_OPT_STEP_GRAPH_FAULT_HIST", "SGLANG_OPT_STEP_GRAPH_FAULT_SNAP", "SGLANG_OPT_STEP_GRAPH_FAULT_SCAN")
 
 
 def enabled() -> bool:

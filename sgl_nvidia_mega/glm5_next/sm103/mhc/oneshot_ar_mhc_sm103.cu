@@ -74,9 +74,10 @@ static void cluster_mode_init() {
     const int xfirst = env_int("SGLANG_NVIDIA_MEGA_ARMHC_XFIRST", 0);
     g_cl.flags = (fast ? 1 : 0) | (early ? 2 : 0) | (push == 1 ? 4 : 0) | (push == 2 ? 8 : 0) | (lowreg == 1 ? 16 : 0) |
                  (lowreg == 2 ? 32 : 0) | (xfirst ? 512 : 0);
-    // H106: SGLANG_NVIDIA_MEGA_ARMHC_H106=<1..15> post-exchange options of the PUSH + XFIRST + early-PDL kernel
-    // (bit-identical; flags bits 10-13). Default 0 (off). Ignored unless PUSH_TAIL=1, XFIRST=1, EARLY_PDL=1.
-    const int h106 = env_int("SGLANG_NVIDIA_MEGA_ARMHC_H106", 0) & 15;
+    // H106: SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL=1 turns on all four post-exchange options (option 15) of the PUSH +
+    // XFIRST + early-PDL kernel (bit-identical; flags bits 10-13). Default 0 (off). Ignored unless PUSH_TAIL=1,
+    // XFIRST=1, EARLY_PDL=1.
+    const int h106 = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL", 0) ? 15 : 0;
     if (h106 && (g_cl.flags & 518) == 518 && !(g_cl.flags & 32)) g_cl.flags |= h106 << 10;
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);

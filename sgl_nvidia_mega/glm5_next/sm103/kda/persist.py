@@ -1503,12 +1503,20 @@ def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
     return tuple(flags) + tuple(f for f in T7_FLAGS if f not in flags)
 
 
+# Bit-exact build options selected by env, appended (in this order) to the measured per-head defaults.
+ENV_BUILD_OPTIONS = (
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL", "PB"),
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GATE_OFF_CRITICAL_PATH", "GOFF"),
+    ("SGLANG_NVIDIA_MEGA_KDA_PERSIST_ACQUIRE_EXIT_TICKET", "EXITF2"),
+)
+
+
 def default_defs(heads: int) -> tuple:
-    """Measured best per TP (kbench10v11b/v14): TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages."""
-    env = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_DEFS")
-    if env is not None:
-        return tuple(d for d in env.split(",") if d.strip())
-    return ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
+    """Measured best per TP (kbench10v11b/v14): TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages.
+    Plus the build options switched on by env: SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL=1 (PB),
+    _GATE_OFF_CRITICAL_PATH=1 (GOFF), _ACQUIRE_EXIT_TICKET=1 (EXITF2)."""
+    base = ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
+    return base + tuple(tok for env, tok in ENV_BUILD_OPTIONS if os.environ.get(env, "0").strip() not in ("", "0"))
 
 
 def _split_defs(defs) -> tuple[int, tuple]:

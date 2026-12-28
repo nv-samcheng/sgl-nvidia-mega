@@ -22,7 +22,7 @@ STEP_GRAPH = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH"
 # same generator); real-acceptance runs are unchanged.
 STEP_GRAPH_CHAIN_VERIFY = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_CHAIN_VERIFY"
 # Allow the step graph on a PD decode worker (disaggregation_mode decode).
-STEP_GRAPH_PD_DECODE = "SGLANG_NVIDIA_MEGA_SPEC_STEP_GRAPH_PD"
+STEP_GRAPH_PD_DECODE = "SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_PD_DECODE"
 # Copy the step's live inputs into the graph's static buffers in one launch.
 STEP_GRAPH_FUSED_INPUT_COPY = "SGLANG_SPEC_STEP_GRAPH_FUSED_INPUT_COPY"
 # predict / accept_index / num_correct_drafts as views of one buffer: one rank-0
@@ -39,12 +39,12 @@ FUSED_RELAY = "SGLANG_SPEC_FUSED_RELAY"
 # H27: the per-replay simulated acceptance length is written by one kernel launch
 # carrying the value as an argument, instead of a pinned-ring host-to-device copy.
 # Same name as the SGLang-side switch (sglang/srt/speculative/h27_glue.py).
-H27_HOST_INTS = "SGLANG_OPT_H27_HOST_INTS"
+H27_HOST_INTS = "SGLANG_OPT_SPEC_HOST_INTS_AS_KERNEL_ARGS"
 # H44: the replay's input copy and the simulated-length write in one launch (needs
 # H27_HOST_INTS and STEP_GRAPH_FUSED_INPUT_COPY); the FutureMap seq-lens publish
 # captured at the end of the step graph. Same names as sglang/srt/speculative/h44_glue.py.
-H44_PRELUDE = "SGLANG_OPT_H44_PRELUDE"
-H44_GRAPH_PUBLISH = "SGLANG_OPT_H44_GRAPH_PUBLISH"
+H44_PRELUDE = "SGLANG_OPT_SPEC_STEP_GRAPH_FUSED_PRELUDE"
+H44_GRAPH_PUBLISH = "SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH"
 
 ALL = (
     STEP_GRAPH,

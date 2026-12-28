@@ -62,18 +62,22 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PROF", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_PROF")
         name = name + "_prof"
-    # H92: SGLANG_NVIDIA_MEGA_ARMHC_PPOLL=1 builds the parallel-lane-poll variant (bit-identical outputs).
-    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL", "0") not in ("", "0") and "ar_mhc" in name:
+    # H92: SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_LANE_POLL=1 builds the parallel-lane-poll variant (bit-identical outputs).
+    # SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL=1 implies it.
+    _parallel_poll = os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL", "0") not in ("", "0")
+    if (
+        os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_LANE_POLL", "0") not in ("", "0") or _parallel_poll
+    ) and "ar_mhc" in name:
         flags.append("-DARMHC_PPOLL")
         name = name + "_ppoll"
-        # H123: SGLANG_NVIDIA_MEGA_ARMHC_PPOLL2=1 (with PPOLL) checks every lane before reloading the pending ones
-        # (bit-identical outputs; W8 one-way 2.95 -> 1.74 us in the 2-tray replica).
-        if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PPOLL2", "0") not in ("", "0"):
+        # H123: SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_POLL=1 (the lane poll plus) checks every lane before reloading the
+        # pending ones (bit-identical outputs; W8 one-way 2.95 -> 1.74 us in the 2-tray replica).
+        if _parallel_poll:
             flags.append("-DARMHC_PPOLL2")
             name = name + "2"
-    # H106: SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL=1 instantiates every H106 option 1..15 (benchmarks); the default build
+    # H106: SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL_ALL_VARIANTS=1 instantiates every H106 option 1..15 (benchmarks); the default build
     # carries only the served ones (15, 22, 23).
-    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_H106_ALL", "0") not in ("", "0") and "ar_mhc" in name:
+    if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL_ALL_VARIANTS", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_H106_ALL")
         name = name + "_h106all"
     return load_sm103_cpp_extension(

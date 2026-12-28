@@ -96,20 +96,20 @@ def fused_route_max_m() -> int:
     return max(0, min(val, MAX_ROWS))
 
 
-MOE_FQ_ENV = "SGLANG_NVIDIA_MEGA_MOE_FQ"
+MOE_FQ_ENV = "SGLANG_NVIDIA_MEGA_MOE_FUSED_INPUT_QUANT"
 MOE_EARLY_ENV = "SGLANG_NVIDIA_MEGA_MOE_EARLY"
 MOE_FQ_MAX_M = 8  # engine staging rows (engine_flash.XST_ROWS)
 # opt/moe-pack (default off): warp-0 fast pack + early producer for pre-routed engines at M <= 8
 # (MOE_FP=1), and light-cluster ring depth for last-round balance (MOE_BAL = 1 auto | 2 | 3).
-MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FP"
+MOE_FP_ENV = "SGLANG_NVIDIA_MEGA_MOE_FAST_PACK"
 MOE_BAL_ENV = "SGLANG_NVIDIA_MEGA_MOE_BAL"
-MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_DEPTH"  # ring depth of every cluster: 0 (4) | 2 | 3
+MOE_DEPTH_ENV = "SGLANG_NVIDIA_MEGA_MOE_RING_DEPTH"  # ring depth of every cluster: 0 (4) | 2 | 3
 MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 # H43 (default off): FQ x loads + NVFP4 staging before griddepcontrol.wait on the pre-routed FQ+FP engine;
 # the standalone route kernel then triggers its dependents only after its own wait (x complete).
-MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_XPRE"
+MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
 # H54 measurement only (eager servers): compare every fused router+route call with the stock path
-_H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGA_H54_CHECK", "").strip() == "1"
+_H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK", "").strip() == "1"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -399,9 +399,12 @@ class MegaMoeFlashRuntime:
         self.bal = _env_choice(MOE_BAL_ENV, (0, 1, 2, 3))
         self.depth = _env_choice(MOE_DEPTH_ENV, (0, 2, 3))
         self.xpre = _env_flag(MOE_XPRE_ENV) and self.fuse_quant and self.fast_pack
-        # H127 engine bits (engine_flash h127): 8 PREG (per-unit g1/gs2/g2 SMEM table), 32 NOEND (no trailing
-        # cluster barrier); default 0 = the served engine. e.g. SGLANG_NVIDIA_MEGA_MOE_H127=40
-        self.h127 = int(os.environ.get("SGLANG_NVIDIA_MEGA_MOE_H127", "0") or 0)
+        # H127 engine bits (engine_flash h127): 8 PREG (per-unit g1/gs2/g2 SMEM table,
+        # SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES=1), 32 NOEND (no trailing cluster barrier,
+        # SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER=1); default 0 = the served engine.
+        self.h127 = (8 if _env_flag("SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES") else 0) | (
+            32 if _env_flag("SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER") else 0
+        )
         dev_idx = (
             device.index if device.index is not None else torch.cuda.current_device()
         )

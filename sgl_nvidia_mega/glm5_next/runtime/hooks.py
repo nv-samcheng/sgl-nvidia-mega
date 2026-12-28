@@ -39,7 +39,7 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
     mega_nvfp4_moe_handback_reason,
 )
 
-_H124_ROWSEL = os.environ.get("SGLANG_OPT_H124_ROWSEL", "0").strip() not in ("", "0")
+_H124_ROWSEL = os.environ.get("SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -406,7 +406,7 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
 
 
 # ---------------------------------------------------------------------------
-# H151: L2 prefetch of the DSA indexer top-k's own SASS (SGLANG_NVIDIA_MEGA_H151_CODEPF=1)
+# H151: L2 prefetch of the DSA indexer top-k's own SASS (SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH=1)
 # ---------------------------------------------------------------------------
 # The served top-k (sglang topk_v2 module, topk_small_batch_cluster_kernel<PDL, KPOOL, 16, 1>) runs once per
 # DSA layer; between two DSA layers its code is evicted from L2, and its first instructions are fetched
@@ -423,7 +423,7 @@ def _h151_on() -> bool:
     if on is None:
         import os
 
-        on = os.environ.get("SGLANG_NVIDIA_MEGA_H151_CODEPF", "0").strip() not in ("", "0")
+        on = os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH", "0").strip() not in ("", "0")
         _H151["on"] = on
     return on
 
@@ -465,7 +465,7 @@ def _h151_code_ranges() -> Optional[list]:
         return []
     import os
 
-    must = [m for m in os.environ.get("SGLANG_NVIDIA_MEGA_H151_FNS", "topk_small_batch_cluster_kernel,TopKModeE3ELj16ELj1E").split(",") if m]
+    must = [m for m in os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH_FUNCTIONS", "topk_small_batch_cluster_kernel,TopKModeE3ELj16ELj1E").split(",") if m]
     found = codepf.ranges(must)
     if not found:
         _H151["tries"] = _H151.get("tries", 0) + 1
@@ -764,14 +764,14 @@ if _SE_MODE not in ("alt", "early", "serial"):
 
 
 # ---------------------------------------------------------------------------
-# H145 (SGLANG_NVIDIA_MEGA_H145_MOEWARM): the first MoE engine call of a forward runs ~10 us long in every
+# H145 (SGLANG_NVIDIA_MEGA_MOE_FIRST_CALL_WARM): the first MoE engine call of a forward runs ~10 us long in every
 # nsys (TP8 and TP4). Every later engine accumulates into out_fp32 lines that the previous boundary kernel has
 # just read and zeroed (L2-hot); the first one (layer 3, after the dense layers and ~650 us of draft) finds them
 # cold since the previous forward's terminal finalize. Warm them by re-zeroing the (already zero) buffer:
 #   1: on a side stream forked at the first MoE layer's FFN(L-1)->Attn(L) boundary, joined before its engine;
 #   2: on the current stream right before the first MoE launch (probe only; serial).
 # Writes zeros into a zero buffer: outputs bit-identical.
-_H145_MOEWARM = int(os.environ.get("SGLANG_NVIDIA_MEGA_H145_MOEWARM", "0") or 0)
+_H145_MOEWARM = int(os.environ.get("SGLANG_NVIDIA_MEGA_MOE_FIRST_CALL_WARM", "0") or 0)
 _H145_WARM = {"first_lid": None, "stream": None, "pending": False, "logged": False}
 
 
@@ -1342,7 +1342,7 @@ _KDA_LMK: list[int] = []
 
 
 def _kda_lmk() -> int:
-    """SGLANG_NVIDIA_MEGA_KDA_LMK level (read once; see kda_cluster_integration.py)."""
+    """KDA cluster level from SGLANG_NVIDIA_MEGA_KDA_CLUSTER_REQUEST_RING / _FOLD_GATE_PROJ (read once; see kda_cluster_integration.py)."""
     if not _KDA_LMK:
         from sgl_nvidia_mega.glm5_next.sm103.kda.kda_cluster_integration import (
             kda_lmk_level,
@@ -1367,7 +1367,7 @@ def _kda_static_verify_handback(forward_batch: Any) -> Optional[str]:
     lin = getattr(backend, "linear_attn_backend", backend)
     pool = getattr(lin, "state_pool", None)
     if _kda_lmk() >= 1:
-        # lev3: the layer megakernel (SGLANG_NVIDIA_MEGA_KDA_LMK>=1) takes the request ring itself;
+        # lev3: the layer megakernel (KDA cluster level >= 1) takes the request ring itself;
         # it supersedes the early handback (both target the same kernels), so never hand back here.
         return None
     if pool is not None and bool(getattr(pool, "replayssm_request_ring", False)):
@@ -1493,9 +1493,9 @@ def _around_glm5_next_linear_attn_forward(
 
 
 _KDA_PERSIST_KEEP_PF = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_KEEP_PF", "0").strip() not in ("", "0")
-# SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
+# SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK=N: eager calls only, the first N per layer also run the separate-kernel
 # path on the same inputs and log the differences (Y, ring rows, conv window); the served result is the persistent one.
-_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_CHECK", "0").strip() or 0)
+_KDA_PERSIST_CHECK = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_CHECK", "0").strip() or 0)
 _KDA_PERSIST_CHECKED: dict[int, int] = {}
 
 
@@ -1594,11 +1594,11 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     return cp_sequence_to_interleave_order(y, forward_batch, gathered_rows)
 
 
-# SGLANG_NVIDIA_MEGA_KDA_PERSIST_GCHECK=1 (check arm only, slower): every verify call, eager or inside the CUDA
+# SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK=1 (check arm only, slower): every verify call, eager or inside the CUDA
 # graph, also runs the separate-kernel path on the same inputs (rings and conv window restored in between) and
 # accumulates on the device, per layer: [calls, sum y_rel, max y_rel, max rawv_rel, max rawk_rel, max g_rel,
 # max beta_rel, max cwin_rel, nan count]. The served result is the persistent one; eager forwards log the table.
-_KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_GCHECK", "0").strip() not in ("", "0")
+_KDA_PERSIST_GCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_GRAPH_CHECK", "0").strip() not in ("", "0")
 _KDA_GCHECK_STATS: dict[int, Any] = {}
 _KDA_GCHECK_LAST = [0.0]
 _KDA_GCHECK_THREAD: list = []
@@ -1648,11 +1648,11 @@ def _kda_persist_gcheck(module: Any, kp: Any, x: torch.Tensor, ops: dict, forwar
     return y
 
 
-# H90: SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK=<defs> (exactness arm only, slower): every verify call, eager or inside
+# H90: SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK=<defs> (exactness arm only, slower): every verify call, eager or inside
 # the CUDA graph, first runs a second persistent build with <defs> (e.g. the served S4) on the same live inputs,
 # restores the rings and the conv window, then runs the served build, and counts on the device, per layer:
 # [calls, calls with any bitwise difference, differing elements] over Y, the 4 ring rows and the conv window.
-_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_BCHECK", "").strip()
+_KDA_PERSIST_BCHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_KDA_PERSIST_BITWISE_CHECK", "").strip()
 _KDA_BCHECK_REF: dict[int, Any] = {}
 _KDA_BCHECK_STATS: dict[int, Any] = {}
 
@@ -2090,13 +2090,13 @@ def _lm_head_fi_enabled() -> bool:
     return os.environ.get(LM_HEAD_FI_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
-# H83: SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ANY=1 (with LM_HEAD_FI=1) also routes lm_head shapes the plan
+# H83: SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES=1 (with LM_HEAD_FI=1) also routes lm_head shapes the plan
 # leaves on SGLang's stock path, e.g. TP8's 19360x4096 vocab shard (cuBLAS nvjet, BF16 logits), but
 # only when SGLang would produce BF16 logits there (no FP32 lm_head / FP32 logits config): the stock
 # kernel then writes BF16 logits from an FP32 accumulator, as FlashInfer does, so precision is
 # unchanged (accumulation order only). kb-h83 s1 (GB300, cold, graph): 19360x4096 M=1 25.21 -> 22.96 us,
 # M=6 25.41 -> 23.61, M=12 25.67 -> 24.21.
-LM_HEAD_FI_ANY_ENV = "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ANY"
+LM_HEAD_FI_ANY_ENV = "SGLANG_NVIDIA_MEGA_LM_HEAD_FI_ALL_SHAPES"
 
 
 def _lm_head_fi_any() -> bool:
@@ -2279,7 +2279,7 @@ def _around_stage_boundary_finish(
         sel = compute_draft_extend_select_index(forward_batch)
         if sel is not None and sel.numel() > 0:
             did_prune = False
-            # H124 (SGLANG_OPT_H124_ROWSEL=1): partial + residual rows in one launch (bit-identical copies).
+            # H124 (SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT=1): partial + residual rows in one launch (bit-identical copies).
             rs = getattr(forward_batch, "residual_stream", None)
             part = getattr(hidden_states, "partial", None)
             if (

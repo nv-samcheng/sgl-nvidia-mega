@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H94 fix: FlashInfer autotune profiling on its own stream (``SGLANG_OPT_H94_FI_TUNE_STREAM=1``, default off).
+"""H94 fix: FlashInfer autotune profiling on its own stream (``SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM=1``, default off).
 
 The race (notes/h94-race.md). The DSA indexer's FP32 head gate (``weights_proj``, M = 6 x bs rows) runs as cuBLAS
 SIMT sgemm + split-K reduce when M > 16 (bs >= 3). cuBLAS takes its 32 MiB workspace from PyTorch's per
@@ -33,7 +33,7 @@ import torch
 
 logger = logging.getLogger(__name__)
 
-ENV = "SGLANG_OPT_H94_FI_TUNE_STREAM"
+ENV = "SGLANG_OPT_FLASHINFER_AUTOTUNE_SIDE_STREAM"
 _local = threading.local()
 _streams: dict = {}
 

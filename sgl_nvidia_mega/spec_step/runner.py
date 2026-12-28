@@ -324,7 +324,7 @@ def step_cuda_graph_unsupported_reason(server_args: ServerArgs) -> Optional[str]
         # PD decode admits transferred requests as plain decode rows (KV already in
         # pool slots, the first draft round from SGLang's draft input); prebuilt and
         # extend batches fall back per step, and the per-step eligibility checks, key
-        # and probe guard the rest. Opt-in: SGLANG_NVIDIA_MEGA_SPEC_STEP_GRAPH_PD=1.
+        # and probe guard the rest. Opt-in: SGLANG_NVIDIA_MEGAKERNEL_SPEC_STEP_GRAPH_PD_DECODE=1.
         (
             "disaggregation_mode",
             cfg.disaggregation_mode != "null"
@@ -499,9 +499,9 @@ def _h137_take():
 
 # H79 (sglang/srt/speculative/h79_glue.py): runtime A/B switch file, and the prelude that also
 # does the mamba-track gather (needs the H44 prelude: H27 host ints + fused input copy).
-_H79_AB = bool(os.environ.get("SGLANG_OPT_H79_AB_FILE", ""))
+_H79_AB = bool(os.environ.get("SGLANG_OPT_SPEC_AB_SWITCH_FILE", ""))
 # H88 DIAG (sglang/srt/speculative/h88_glue.py): %globaltimer stamps around the step graph.
-_H88_STAMP = os.environ.get("SGLANG_OPT_H88_STAMP", "").strip().lower() in ("1", "true", "yes", "on")
+_H88_STAMP = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_STAMPS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _h79_first_decode(batch) -> bool:
@@ -512,9 +512,9 @@ def _h79_first_decode(batch) -> bool:
 
 
 def _h79_dot_dump(stream) -> None:
-    """H79 DIAG (SGLANG_OPT_H79_GRAPH_DOT=DIR): the step graph being captured as a DOT file (rank 0,
+    """H79 DIAG (SGLANG_OPT_SPEC_STEP_GRAPH_DOT_DIR=DIR): the step graph being captured as a DOT file (rank 0,
     first capture), to read its root nodes, node types and edges."""
-    out_dir = os.environ.get("SGLANG_OPT_H79_GRAPH_DOT", "")
+    out_dir = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_DOT_DIR", "")
     if not out_dir or getattr(_h79_dot_dump, "done", False):
         return
     try:
@@ -536,7 +536,7 @@ def _h79_dot_dump(stream) -> None:
 
 def _h79_prelude_wanted() -> bool:
     return (
-        switches.enabled("SGLANG_OPT_H79_PRELUDE")
+        switches.enabled("SGLANG_OPT_SPEC_STEP_GRAPH_PRELUDE_TRACK_SLOT_GATHER")
         and switches.enabled(switches.H27_HOST_INTS)
         and switches.enabled(switches.H44_PRELUDE)
     )
@@ -690,7 +690,7 @@ class _StepGraph:
     sim_accept_len: Optional[torch.Tensor] = None
     sim_draw_args: Optional[Tuple[float, str, int, Optional[torch.Generator]]] = None
     grammar: Optional[_GrammarStep] = None
-    # H44 (SGLANG_OPT_H44_GRAPH_PUBLISH): the FutureMap whose seq-lens publish the graph does.
+    # H44 (SGLANG_OPT_SPEC_STEP_GRAPH_PUBLISH_IN_GRAPH): the FutureMap whose seq-lens publish the graph does.
     h44_future_map: Any = None
     num_replays: int = 0
     memory_bytes: int = 0
@@ -976,7 +976,7 @@ class EagleStepCudaGraphRunner:
                 )
                 or "no other outcome",
             )
-            if os.environ.get("SGLANG_OPT_H53_CHECK", "") == "1":
+            if os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK", "") == "1":
                 # H53 CHECK counters (one small D2H per stage, every stats interval; diagnostic mode only)
                 from sglang.srt.speculative import h53_glue
 
@@ -1181,7 +1181,7 @@ class EagleStepCudaGraphRunner:
             if target is not None and target[1] is batch.req_pool_indices:
                 self._h44_publish_target = target
         prof = None
-        prof_dir = os.environ.get("SGLANG_OPT_H79_CAPTURE_PROF", "")
+        prof_dir = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_CAPTURE_PROFILE_DIR", "")
         if prof_dir and torch.distributed.get_rank() == 0 and not self._stats["h79_capture_prof"]:
             # H79 DIAG: the host call sites of every captured launch (torch profiler, CPU ops with
             # stacks, rank 0, first capture only).
@@ -1343,7 +1343,7 @@ class EagleStepCudaGraphRunner:
                 h137_published = False
                 target = getattr(self, "_h44_publish_target", None)
                 if (
-                    switches.enabled("SGLANG_OPT_H79_RING")
+                    switches.enabled("SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH")
                     and target is not None
                     and isinstance(capture_batch.req_pool_indices, torch.Tensor)
                 ):
@@ -1363,7 +1363,7 @@ class EagleStepCudaGraphRunner:
                             capture_batch.req_pool_indices,
                             result.new_seq_lens,
                         )
-                if not h79_ring and switches.enabled("SGLANG_OPT_H79_RING"):
+                if not h79_ring and switches.enabled("SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH"):
                     from sglang.srt.speculative import h79_glue
 
                     h79_ring = h79_glue.ring_commit(

@@ -214,12 +214,17 @@ class RowParallelEhProjModule(torch.nn.Module):
         return tensor_model_parallel_all_reduce(self.forward_partial(eh_input))
 
 
-# H83: SGLANG_NVIDIA_MEGA_EH_TP8 picks the TP8 eh_proj (default: SGLang's replicated nn.Linear, cuBLAS):
-#   row  RowParallelEhProjModule at TP8 too (K shard 4096x1024 + a TP8 all-reduce; set EH_FI=1 for FI partials)
-#   fi   keep it replicated (4096x8192 on every rank) but run FlashInfer mm_bf16 (cute-dsl, PDL) under graph
+# H83: the TP8 eh_proj (default: SGLang's replicated nn.Linear, cuBLAS):
+#   SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_ROW_PARALLEL=1  RowParallelEhProjModule at TP8 too (K shard 4096x1024 + a TP8
+#        all-reduce; set EH_FI=1 for FI partials)
+#   SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI=1  keep it replicated (4096x8192 on every rank) but run FlashInfer mm_bf16 (cute-dsl, PDL) under graph
 #        capture at M <= 16: kb-h83 s1 (GB300, cold, graph) M=1 14.21 -> 10.22 us. Same products and FP32
 #        accumulation, BF16 out: accumulation order only, no new collective.
-_EH_TP8 = os.environ.get("SGLANG_NVIDIA_MEGA_EH_TP8", "").strip().lower()
+_EH_TP8 = (
+    "fi"
+    if os.environ.get("SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI", "0").strip() not in ("", "0")
+    else ("row" if os.environ.get("SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_ROW_PARALLEL", "0").strip() not in ("", "0") else "")
+)
 
 
 class ReplicatedFiEhProjModule(torch.nn.Module):
