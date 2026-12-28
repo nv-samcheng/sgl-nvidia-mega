@@ -39,7 +39,7 @@ from sgl_nvidia_mega.glm5_next.sm103.moe.mega_moe_flash_runtime import (
     mega_nvfp4_moe_handback_reason,
 )
 
-_H124_ROWSEL = os.environ.get("SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
+_H124_ROWSEL = os.environ.get("SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
@@ -2279,7 +2279,7 @@ def _around_stage_boundary_finish(
         sel = compute_draft_extend_select_index(forward_batch)
         if sel is not None and sel.numel() > 0:
             did_prune = False
-            # H124 (SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT=1): partial + residual rows in one launch (bit-identical copies).
+            # H124 (SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT=1): partial + residual rows in one launch (bit-identical copies).
             rs = getattr(forward_batch, "residual_stream", None)
             part = getattr(hidden_states, "partial", None)
             if (

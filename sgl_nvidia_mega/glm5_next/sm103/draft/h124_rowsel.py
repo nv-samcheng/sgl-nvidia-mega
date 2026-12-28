@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""H124: the draft-extend post-attention row select of two tensors in one launch (SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT=1).
+"""H124: the draft-extend post-attention row select of two tensors in one launch (SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT=1).
 
 The stock hook (runtime/hooks.py ``_around_stage_boundary_finish``) prunes the attention partial and the residual to
 the per-request last accepted rows with two torch advanced-index launches (``x[sel]``). ``gather_rows2(a, b, sel)``
@@ -19,7 +19,7 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-ENABLED = os.environ.get("SGLANG_OPT_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
+ENABLED = os.environ.get("SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
 _LOGGED = [False]
 _BITS = {1: tl.int8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
 _VIEW = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
