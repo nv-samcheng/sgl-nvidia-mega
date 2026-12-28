@@ -338,9 +338,15 @@ def _environment() -> dict:
 _SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGA", "SGLANG_OPT_", "K31DRAFT_", "MUSE_VR_")
 
 
+# The switch-keyed cache tag is derived from the switches themselves; keep it out so the keys stay as in v1.
+_NOT_SWITCHES = ("SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE_TAG",)
+
+
 def _switches() -> list:
     return sorted(
-        (k, v) for k, v in os.environ.items() if k.startswith(_SWITCH_PREFIXES)
+        (k, v)
+        for k, v in os.environ.items()
+        if k.startswith(_SWITCH_PREFIXES) and k not in _NOT_SWITCHES
     )
 
 
