@@ -166,8 +166,73 @@ class RowParallelEhProjModule(torch.nn.Module):
         )
         self._fi_tuned: set = set()
 
+        indexed = os.environ.get("SGLANG_GLM5_NEXT_INDEXED_EH_TP4", "0")
+        self.indexed_eh_enabled = (
+            self.world_size == 4
+            and (out_dim, in_dim) == (4096, 8192)
+            and indexed in ("1", "pdl")
+        )
+        self.indexed_eh_early = indexed == "pdl"
+        self._logged_indexed_rows = set()
+
+    def try_forward_indexed_eh(
+        self,
+        ids: torch.Tensor,
+        table: torch.Tensor,
+        previous: torch.Tensor,
+        enorm: torch.Tensor,
+        hnorm: torch.Tensor,
+        eps: float,
+    ) -> Optional[torch.Tensor]:
+        """Skip full EH materialization and the subsequent slice + contiguous."""
+        if not (
+            self.indexed_eh_enabled
+            and ids.is_cuda
+            and ids.ndim == 1
+            and 0 < ids.numel() <= 8
+            and ids.is_contiguous()
+            and ids.dtype in (torch.int32, torch.int64)
+            and table.ndim == 2
+            and table.shape[0] > 0
+            and table.shape[1] == 4096
+            and previous is not None
+            and previous.shape == (ids.numel(), 4096)
+            and enorm.shape == hnorm.shape == (4096,)
+            and self.weight.dtype == torch.bfloat16
+            and self.weight.device == ids.device
+            and all(
+                t.device == ids.device
+                and t.dtype == torch.bfloat16
+                and t.is_contiguous()
+                and t.data_ptr() % 16 == 0
+                for t in (table, previous, enorm, hnorm)
+            )
+        ):
+            return None
+        from sglang.srt.distributed.communication_op import (
+            tensor_model_parallel_all_reduce,
+        )
+
+        from sgl_nvidia_mega.glm5_next.sm103.draft.eh_norm_sm103 import indexed_eh_tp4
+
+        source, weight = (table, enorm) if self.rank < 2 else (previous, hnorm)
+        if self.rank == 0 and ids.numel() not in self._logged_indexed_rows:
+            self._logged_indexed_rows.add(ids.numel())
+            logger.info(
+                "glm5_next: indexed EH TP4 dispatched M=%d early=%s",
+                ids.numel(),
+                self.indexed_eh_early,
+            )
+        x_shard = indexed_eh_tp4(
+            ids, source, weight, self.rank, eps, early=self.indexed_eh_early
+        )
+        return tensor_model_parallel_all_reduce(self._linear_shard(x_shard))
+
     def forward_partial(self, eh_input: torch.Tensor) -> torch.Tensor:
         x_shard = eh_input[:, self.col_start : self.col_end].contiguous()
+        return self._linear_shard(x_shard)
+
+    def _linear_shard(self, x_shard: torch.Tensor) -> torch.Tensor:
         m, k = int(x_shard.shape[0]), int(x_shard.shape[1])
         n = int(self.weight.shape[0])
         if (

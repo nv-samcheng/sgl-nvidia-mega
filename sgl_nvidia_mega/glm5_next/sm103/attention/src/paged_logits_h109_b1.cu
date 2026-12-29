@@ -184,7 +184,13 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
     const uint32_t lane = ptx::get_lane_idx();
     const uint32_t cta = blockIdx.x, grid = gridDim.x;
     const bool prewait = flags & 1u;
+#ifdef SGL_GLM_VERIFY_STRIPED
+    // 1M real tokens / 4 tokens per pool / 128 keys per tile <= 2048
+    // tiles. On a full GB300 at most 16 tiles belong to each CTA.
+    constexpr bool dynamic = false;
+#else
     const bool dynamic = not (flags & 4u);
+#endif
     const bool skip_epi = flags & 8u, skip_mma = flags & 16u;
     unsigned long long* st = stamps ? stamps + cta * 8 : nullptr;
     if (st and threadIdx.x == 0) st[0] = gtimer();
@@ -225,9 +231,17 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
             // ---------------- producer ----------------
             if (not prewait) cudaGridDependencySynchronize();
             // lanes 0..3: pages of the static tiles c, c + grid; lane 0: the first grab; all: the length
+#ifdef SGL_GLM_VERIFY_STRIPED
+            // Each lane reads one of this CTA's first 32 page IDs. The
+            // tail loop below also covers grids smaller than 128 SMs.
+            const uint32_t sp = 2 * (cta + (lane >> 1) * grid) + (lane & 1);
+            const uint32_t len = __ldg(context_lens + (kRows - 1));
+            const uint32_t spec = sp < block_table_width ? __ldg(block_table + sp) : 0u;
+#else
             const uint32_t sp = lane < 2 ? 2 * cta + lane : 2 * (cta + grid) + (lane - 2);
             const uint32_t len = __ldg(context_lens + (kRows - 1));
             const uint32_t spec = (lane < 4 and sp < block_table_width) ? __ldg(block_table + sp) : 0u;
+#endif
             uint32_t grab = 0;
             if (dynamic and lane == 0) grab = atomicAdd(sched, 2u);
             const uint32_t np = (len + kPage - 1) / kPage;
@@ -285,7 +299,21 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
                     base = __shfl_sync(0xffffffffu, nxt, 0);
                 }
             } else {
+#ifdef SGL_GLM_VERIFY_STRIPED
+                // No scheduler atomics and no page-table dependencies within
+                // the main issue loop. Keep the first two tiles before the
+                // optional grid dependency wait, as in the original kernel.
+                for (uint32_t j = 2; j < 16; ++j) {
+                    const uint32_t f = cta + j * grid;
+                    if (f >= T) break;
+                    const uint32_t c0 = __shfl_sync(0xffffffffu, spec, 2 * j);
+                    const uint32_t c1 = __shfl_sync(0xffffffffu, spec, 2 * j + 1);
+                    put(f, c0, c1, j >= kKVStages);
+                }
+                for (uint32_t f = cta + 16 * grid; f < T; f += grid) {
+#else
                 for (uint32_t f = cta + 2 * grid; f < T; f += grid) {
+#endif
                     const uint32_t pg = 2 * f + lane;
                     const uint32_t cc = (lane < 2 and pg < np) ? __ldg(block_table + pg) : 0u;
                     put(f, __shfl_sync(0xffffffffu, cc, 0), __shfl_sync(0xffffffffu, cc, 1), true);

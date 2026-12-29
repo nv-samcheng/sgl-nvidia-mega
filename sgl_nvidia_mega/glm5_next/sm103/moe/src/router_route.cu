@@ -43,6 +43,11 @@
 #ifndef RR_FAST_TOPK
 #define RR_FAST_TOPK 1
 #endif
+// TP4 verification only. The H54 runtime checks every served shape
+// against the corresponding SGLang tiny_mma + route before graph capture.
+#ifndef RR_VERIFY
+#define RR_VERIFY 0
+#endif
 #if RR_PROF
 #define RR_STAMP(k)                                                          \
   do {                                                                       \
@@ -293,6 +298,9 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
       const float4 p3 = *reinterpret_cast<const float4*>(pbuf + (1 * kMTiles + i) * 128 + lane_id * 4);
       const float a2[4] = {p2.x, p2.y, p2.z, p2.w};
       const float a3[4] = {p3.x, p3.y, p3.z, p3.w};
+#if RR_VERIFY
+      float sums[4];
+#endif
 #pragma unroll
       for (unsigned int r = 0; r < 4; ++r) {
         // tiny_mma cta_sum: s_partial[0] + s_partial[1] + s_partial[2] + s_partial[3], in warp order
@@ -301,10 +309,21 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
         sum += a2[r];
         sum += a3[r];
         // acc[r] = (row g, token 2t), (g, 2t + 1), (g + 8, 2t), (g + 8, 2t + 1)
+#if RR_VERIFY
+        sums[r] = sum;
+      }
+#pragma unroll
+      for (unsigned int r = 0; r < 4; ++r) {
+        const unsigned int token = i * 8 + t * 2 + (r & 1);
+        const unsigned int row = g + (r >> 1) * 8;
+        s_s[token * kHalfN + tl * kTileN + row] = sums[r];
+      }
+#else
         const unsigned int token = i * 8 + t * 2 + (r & 1);
         const unsigned int row = g + (r >> 1) * 8;
         s_s[token * kHalfN + tl * kTileN + row] = sum;
       }
+#endif
     }
   }
   __syncthreads();
@@ -358,13 +377,88 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   }
   asm volatile("bar.sync 1, %0;" ::"n"(kPerLane * 32) : "memory");
   if (warp_id != 0) return;
+#if !RR_VERIFY
   float scores[kPerLane];
+#endif
   unsigned int keys[kPerLane];
 #pragma unroll
   for (unsigned int j = 0; j < kPerLane; ++j) {
+#if !RR_VERIFY
     scores[j] = s_sc[32 * j + lane];
+#endif
     keys[j] = s_key[32 * j + lane];
   }
+#if RR_VERIFY
+  // Only pack a key if its exact distance from the maximum fits in 23
+  // bits. 9 bits encode the expert ID, resolving exact ties to the lowest
+  // ID. Packed zero is reserved (expert indices end at 287). A nonzero
+  // eighth winner proves all eight precede every key outside the window.
+  unsigned int best = keys[0];
+#pragma unroll
+  for (unsigned int j = 1; j < kPerLane; ++j) best = max(best, keys[j]);
+  const unsigned int peak = __reduce_max_sync(0xffffffffu, best);
+  static_assert(kN < 511u && kPerLane == 9);
+  unsigned int window[kPerLane];
+#pragma unroll
+  for (unsigned int j = 0; j < kPerLane; ++j) {
+    const unsigned int d = peak - keys[j];
+    window[j] = d < (1u << 23) ? ~((d << 9) | (32 * j + lane)) : 0u;
+  }
+  // Sort 8 in descending order and insert the ninth. Drop the ninth
+  // after insertion since no more than 8 can be selected per lane.
+#define RR_PAIR(i, j)                        \
+  do {                                       \
+    const unsigned a = window[i], b = window[j];       \
+    window[i] = max(a, b);                        \
+    window[j] = min(a, b);                        \
+  } while (0)
+  RR_PAIR(0, 1); RR_PAIR(2, 3); RR_PAIR(4, 5); RR_PAIR(6, 7);
+  RR_PAIR(0, 2); RR_PAIR(1, 3); RR_PAIR(4, 6); RR_PAIR(5, 7);
+  RR_PAIR(1, 2); RR_PAIR(5, 6); RR_PAIR(0, 4); RR_PAIR(3, 7);
+  RR_PAIR(1, 5); RR_PAIR(2, 6);
+  RR_PAIR(2, 4); RR_PAIR(3, 5);
+  RR_PAIR(1, 2); RR_PAIR(3, 4); RR_PAIR(5, 6);
+  // Merge the isolated element without a linear dependency chain:
+  // each output is max(window[i], min(window[i-1], window[8])) independently.
+#pragma unroll
+  for (int j = 7; j > 0; --j) window[j] = max(window[j], min(window[j - 1], window[8]));
+  window[0] = max(window[0], window[8]);
+#undef RR_PAIR
+  int chosen = 0;
+  unsigned int win;
+#pragma unroll
+  for (unsigned int rnd = 0; rnd < kTopK; ++rnd) {
+    const unsigned int head = window[0];
+    win = __reduce_max_sync(0xffffffffu, head);
+#pragma unroll
+    for (unsigned int i = 0; i + 1 < kTopK - rnd; ++i) {
+      if (head == win) window[i] = window[i + 1];
+    }
+    if (lane == rnd) chosen = static_cast<int>((~win) & 511u);
+  }
+  if (win == 0u) {
+    // An unusually wide range, including infinities or extreme bias.
+    // Reselect from the full ordered FP32 keys; this branch is warp uniform.
+#pragma unroll 1
+    for (unsigned int rnd = 0; rnd < kTopK; ++rnd) {
+      unsigned int v = keys[0];
+#pragma unroll
+      for (unsigned int j = 1; j < kPerLane; ++j) v = max(v, keys[j]);
+      const unsigned int top = __reduce_max_sync(0xffffffffu, v);
+      unsigned int offer = kN;
+#pragma unroll
+      for (int j = kPerLane - 1; j >= 0; --j) {
+        if (keys[j] == top) offer = 32u * j + lane;
+      }
+      const unsigned int winner = __reduce_min_sync(0xffffffffu, offer);
+      if (lane == rnd) chosen = static_cast<int>(winner);
+#pragma unroll
+      for (unsigned int j = 0; j < kPerLane; ++j) {
+        if (winner == 32u * j + lane) keys[j] = 0u;
+      }
+    }
+  }
+#else
   // stable odd-even transposition sort of (key desc), carrying the stripe j: equal keys keep j ascending,
   // so the head is top8_rows_288's per-lane pick (max untaken key, lowest j on ties)
   unsigned int sk[kPerLane];
@@ -401,6 +495,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
     if (lane == rnd) chosen = winner;
   }
+#endif
 #else
   if (!owner || warp_id != 0) return;
   {
@@ -453,6 +548,9 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     if (lane == rnd) chosen = winner;
   }
 #endif
+#if RR_FAST_TOPK && RR_VERIFY
+  float mine = lane < kTopK ? s_sc[chosen] : 0.f;
+#else
   const int source = chosen & 31;
   float mine = 0.f;
 #pragma unroll
@@ -461,6 +559,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     if ((chosen >> 5) == j) mine = value;
   }
   if (lane >= kTopK) mine = 0.f;
+#endif
   float total = mine;
 #pragma unroll
   for (int offset = 16; offset >= 1; offset >>= 1) total = RoutingAdd(total, __shfl_xor_sync(0xFFFFFFFFu, total, offset));

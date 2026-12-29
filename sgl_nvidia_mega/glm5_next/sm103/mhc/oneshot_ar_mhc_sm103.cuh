@@ -1272,6 +1272,78 @@ __device__ __forceinline__ void cluster_arrive_relaxed() {
     asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
 }
 
+
+// Each masked half is at most 0x7fff, so this addition cannot carry into
+// the adjacent half. The sign-position bits indicate nonzero magnitudes.
+// A negative sign and a zero magnitude indicate an unfilled BF16 slot.
+__device__ __forceinline__ uint32_t tp4_magnitude_flags(uint32_t x) {
+    return (x & 0x7fff7fffu) + 0x7fff7fffu;
+}
+__device__ __forceinline__ uint32_t tp4_canon_pair(uint32_t x) {
+    return x & (tp4_magnitude_flags(x) | 0x7fff7fffu);
+}
+__device__ __forceinline__ uint4 tp4_canon(uint4 v) {
+    return make_uint4(tp4_canon_pair(v.x), tp4_canon_pair(v.y), tp4_canon_pair(v.z), tp4_canon_pair(v.w));
+}
+__device__ __forceinline__ uint32_t tp4_missing(uint4 v) {
+    return (v.x & ~tp4_magnitude_flags(v.x)) | (v.y & ~tp4_magnitude_flags(v.y)) |
+           (v.z & ~tp4_magnitude_flags(v.z)) | (v.w & ~tp4_magnitude_flags(v.w));
+}
+
+// A sender owns a lane until the ring advances. Take three independent
+// system-scope snapshots, then test all 24 halves with one final branch.
+// Retain the original cyclic FP32 reduction order and fail-stop deadline.
+__device__ __forceinline__ void tp4_poll(float acc[8], const uint4* ptr, int64_t stride,
+                                         unsigned long long deadline_ns) {
+    PollDeadline dl;
+    for (;;) {
+        const uint4 a = ld_sys_u4(ptr);
+        const uint4 b = ld_sys_u4(ptr + stride);
+        const uint4 c = ld_sys_u4(ptr + 2 * stride);
+        if (((tp4_missing(a) | tp4_missing(b) | tp4_missing(c)) & kSentU32) == 0) {
+            acc_u4_fp32(acc, a);
+            acc_u4_fp32(acc, b);
+            acc_u4_fp32(acc, c);
+            return;
+        }
+        if (dl.expired(deadline_ns)) __trap();
+    }
+}
+
+// For finite comb logits and the GLM hc_eps (1e-6f), row max subtraction
+// makes the first denominator in [1,4]. Subsequent denominators are
+// between hc_eps and 5. div.full's large-denominator path cannot run.
+__device__ __forceinline__ float sinkhorn_rcp(float b) {
+    float q;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(q) : "f"(b));
+    return q;
+}
+
+template <int Stride>
+__device__ __forceinline__ float sum4_parallel(float c) {
+    // Preserve the butterfly tree while overlapping the three shuffles.
+    const float b = bfly(c, 2 * Stride);
+    const float d = bfly(c, Stride);
+    const float e = bfly(c, 3 * Stride);
+    return add_f32(add_f32(c, b), add_f32(d, e));
+}
+
+template <int kSinkhornIters>
+__device__ __forceinline__ float tp4_sinkhorn(float c, float hc_eps) {
+    constexpr float kLog2e = 1.44269502162933349609375f;
+    const float m = max_f32(max_f32(c, bfly(c, 2)),
+                            max_f32(bfly(c, 1), bfly(c, 3)));
+    c = ex2_approx(mul_f32(sub_f32(c, m), kLog2e));
+    c = add_f32(div_full(c, sum4_parallel<1>(c)), hc_eps);
+    c = mul_f32(c, sinkhorn_rcp(add_f32(sum4_parallel<4>(c), hc_eps)));
+    #pragma unroll 1
+    for (int it = 1; it < kSinkhornIters; ++it) {
+        c = mul_f32(c, sinkhorn_rcp(add_f32(sum4_parallel<1>(c), hc_eps)));
+        c = mul_f32(c, sinkhorn_rcp(add_f32(sum4_parallel<4>(c), hc_eps)));
+    }
+    return c;
+}
+
 // ---- Deferred-Sinkhorn split of sinkhorn_16lane_core (same instruction sequence, two halves).
 // Head: rsqrt, pre, post and the comb logit c of lane (j = l16 >> 2, k = l16 & 3).
 __device__ __forceinline__ float mhc_head_16lane(
@@ -1623,6 +1695,8 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     constexpr bool kEStep = (kOpt & 2) != 0;
     constexpr bool kSplitR = (kOpt & 4) != 0;
     constexpr bool kT256 = (kOpt & 8) != 0;
+    constexpr bool kTp4Pipe = (kOpt & 16) != 0;
+    static_assert(!kTp4Pipe || (kWorldSize == 4 && kTail == 1 && kXFirst && kEarlyTrigger));
     const int tid = threadIdx.x;   // 0..255
     const int warp = tid >> 5;     // 0..7
     const int lane = tid & 31;
@@ -1730,9 +1804,10 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     // Deferred Sinkhorn of the previous boundary (warp 1, overlapped with warp 0's AR).
     if (p.comb_in_raw && warp == 1) {
         const float craw = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
-        const float cfin = sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
+        const float cfin = kTp4Pipe ? tp4_sinkhorn<kSinkhornIters>(craw, p.hc_eps)
+                                   : sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
         if (lane < 16) smem_comb[lane] = cfin;
-        asm volatile("bar.arrive 1, 64;" ::: "memory");
+        asm volatile("barrier.cta.arrive 1, 64;" ::: "memory");
     }
 
     // ---- Phase 0 + 1a (warp 0: lanes 0-15 = slice 0, 16-31 = slice 1; KERNEL 1's tid < 16 work).
@@ -1849,7 +1924,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             slot = step & 3u;
             clear_slot = (step + 2u) & 3u;
         }
-        const uint4 send_u4 = canon_u4(local_u4);
+        const uint4 send_u4 = kTp4Pipe ? tp4_canon(local_u4) : canon_u4(local_u4);
 
         if constexpr (kWorldSize == 8) {
             // H80 TP8 (2 trays, MNNVL fabric ring [4 slots][8 lanes][max_m][512]): lane = sender rank, as the
@@ -1977,6 +2052,9 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                 r0 = ld_sys_u4(poll_ptr);
             }
             acc_u4_fp32(acc_x, r0);
+        } else if constexpr (kTp4Pipe) {
+            const int64_t recv_base = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
+            tp4_poll(acc_x, p.my_buf + recv_base, p.lane_stride_u4, p.deadline_ns);
         } else {
             const int64_t recv_base = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
 #ifdef ARMHC_PPOLL
@@ -2021,7 +2099,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         }
         ARMHC_TS(3);
         if (p.comb_in_raw) {
-            asm volatile("bar.sync 1, 64;" ::: "memory");
+            asm volatile("barrier.cta.sync 1, 64;" ::: "memory");
             #pragma unroll
             for (int i = 0; i < 16; ++i) comb[i] = smem_comb[i];
         }
@@ -2032,7 +2110,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             // H106: hand x to the stream-1..3 warps (2, 3, 5), then stream 0 here. The sum of squares follows
             // after the block barrier (warp 0, from smem_r).
             smem_xv[lane] = xv;
-            asm volatile("bar.arrive 2, 128;" ::: "memory");
+            asm volatile("barrier.cta.arrive 2, 128;" ::: "memory");
             const uint4 out_u = armhc_rnew_stream(xv, rv, post[0], comb[0], comb[4], comb[8], comb[12]);
             *reinterpret_cast<uint4*>(r_out_row + h_off) = out_u;
             *reinterpret_cast<uint4*>(&smem_r[0][lane * 8]) = out_u;
@@ -2113,7 +2191,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         uint4 rv[4];
         #pragma unroll
         for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
-        asm volatile("bar.sync 2, 128;" ::: "memory");
+        asm volatile("barrier.cta.sync 2, 128;" ::: "memory");
         if (p.comb_in_raw) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) cm[i] = smem_comb[i * 4 + c];
@@ -2133,9 +2211,8 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     // warp-0 loop) from smem_r; pushed after the dot partials.
     float sqz = 0.0f;
     if constexpr (kSplitR) {
-        // computed by every warp (warp-uniform straight-line code, so the compiler can interleave it with the dot);
-        // only warp 0's value is pushed.
-        {
+        // Only warp 0 publishes the two ordered sums of squares.
+        if (!kTp4Pipe || warp == 0) {
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
                 const uint4 u = *reinterpret_cast<const uint4*>(&smem_r[c][lane * 8]);
@@ -2367,9 +2444,9 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         if (hi) {
             smem_hi[tl * 2 + 0] = hb[0];
             smem_hi[tl * 2 + 1] = hb[1];
-            asm volatile("bar.arrive 3, 256;" ::: "memory");
+            asm volatile("barrier.cta.arrive 3, 256;" ::: "memory");
         } else {
-            asm volatile("bar.sync 3, 256;" ::: "memory");
+            asm volatile("barrier.cta.sync 3, 256;" ::: "memory");
             #pragma unroll
             for (int jj = 0; jj < 2; ++jj) {
                 const uint4 u = smem_hi[tl * 2 + jj];
@@ -3170,6 +3247,10 @@ inline cudaError_t launch_cluster_h106(int opt, const OneshotArMhcParams& p, cud
 template <int W, int D>
 inline cudaError_t set_cluster_attr_h106() {
     cudaError_t e;
+    if constexpr (W == 4 && (D == 0 || D == 2)) {
+        if ((e = set_cluster_attr<4, D, false, true, 1, 1, true, 19>()) != cudaSuccess) return e;
+        if ((e = set_cluster_attr<4, D, false, true, 1, 1, true, 31>()) != cudaSuccess) return e;
+    }
 #ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 1>()) != cudaSuccess) return e;
 #endif
@@ -3254,6 +3335,20 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
         if (deferred_mode == 2) { CL_DISPATCH_F(W, 2) }                                  \
         else if (deferred_mode == 1) { CL_DISPATCH_F(W, 1) }                             \
         else { CL_DISPATCH_F(W, 0) }                                                     \
+    }
+    // The new bit is scoped to one-row-per-cluster XFIRST + PUSH on TP4.
+    // Unusual epsilons, mode 1 and other topologies keep the original path.
+    if (world_size == 4 && (flags & (518 | 32 | (1 << 14))) == (518 | (1 << 14)) &&
+        p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f) {
+        const bool split = ((flags >> 10) & 15) == 15;
+        if (deferred_mode == 0) {
+            if (split) return launch_cluster_impl<4, 0, false, true, 1, 1, true, 31>(p, stream);
+            return launch_cluster_impl<4, 0, false, true, 1, 1, true, 19>(p, stream);
+        }
+        if (deferred_mode == 2) {
+            if (split) return launch_cluster_impl<4, 2, false, true, 1, 1, true, 31>(p, stream);
+            return launch_cluster_impl<4, 2, false, true, 1, 1, true, 19>(p, stream);
+        }
     }
     CL_DISPATCH_W(2)
     CL_DISPATCH_W(4)

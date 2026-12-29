@@ -108,6 +108,7 @@ MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 # H43 (default off): FQ x loads + NVFP4 staging before griddepcontrol.wait on the pre-routed FQ+FP engine;
 # the standalone route kernel then triggers its dependents only after its own wait (x complete).
 MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
+MOE_EARLY_FC1_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_FC1"
 # H54 measurement only (eager servers): compare every fused router+route call with the stock path
 _H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK", "").strip() == "1"
 
@@ -411,6 +412,25 @@ class MegaMoeFlashRuntime:
         self.nclusters = int(
             cutlass.utils.HardwareInfo(dev_idx).get_max_active_clusters(4)
         )
+        # Only the admitted SM103 H54 six-row specialization opts into
+        # single-token transfers and staged scales. Use the measured exit
+        # schedule locally unless the operator explicitly kept the barrier.
+        # Its 48 distinct picks can span 384 units. At least two clusters
+        # keep each scale table within 256 units. At most 64 clusters put
+        # every first-wave transfer in the first eight expert tiles.
+        scales = "SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES"
+        skip = "SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER"
+        self.early_fc1 = (
+            _env_flag(MOE_EARLY_FC1_ENV)
+            and self.xpre
+            and self.depth == 3
+            and not self.early
+            and not self.bal
+            and 2 <= self.nclusters <= 64
+            and (scales not in os.environ or _env_flag(scales))
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        )
+        self.early_fc1_h127 = 40 if skip not in os.environ or _env_flag(skip) else 8
         # Static FP32 atomic accumulation buffer (ALWAYS zeroed in-place by consumer!)
         self.out_fp32 = torch.zeros((32, HIDDEN), dtype=torch.float32, device=device)
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
@@ -502,6 +522,7 @@ class MegaMoeFlashRuntime:
         early: Optional[bool] = None,
         fast_pack: bool = False,
         xpre: bool = False,
+        early_fc1: bool = False,
     ):
         if early is None:
             early = self.early
@@ -521,7 +542,8 @@ class MegaMoeFlashRuntime:
             int(self.bal),
             int(self.depth),
             bool(xpre),
-            int(self.h127),
+            self.early_fc1_h127 if early_fc1 else int(self.h127),
+            bool(early_fc1),
         )
         fn = self._engine_cache.get(key)
         if fn is None:
@@ -533,11 +555,12 @@ class MegaMoeFlashRuntime:
             from cutlass import Float32, Int32, Int64
             from cutlass.cute.runtime import make_fake_stream
 
-            from .engine_flash import Nvfp4MoeSmallM_Flash
+            from .engine_flash import Nvfp4MoeSmallM_Flash, Nvfp4MoeSmallM_H54M6
 
             z = Int64(0)
+            engine = Nvfp4MoeSmallM_H54M6 if early_fc1 else Nvfp4MoeSmallM_Flash
             fn = cute.compile(
-                Nvfp4MoeSmallM_Flash(
+                engine(
                     inter=key[0],
                     q_acc=key[1],
                     swiglu_limit=key[2],
@@ -577,6 +600,18 @@ class MegaMoeFlashRuntime:
             self._engine_cache[key] = fn
         return fn
 
+    def _early_fc1_serves(self, inter: int, m: int, xpre: bool) -> bool:
+        # Only H54 guarantees valid distinct IDs on this internal buffer.
+        return (
+            self.early_fc1
+            and inter == 512
+            and m == 6
+            and xpre
+            and not self.router_fused_fork_after
+            and self.router_fused is not None
+            and self.router_fused.min_rows <= m <= self.router_fused.max_rows
+        )
+
     def precompile_for_inter(
         self,
         inter: int,
@@ -587,6 +622,18 @@ class MegaMoeFlashRuntime:
         q_accs = (1, 2) if inter in (256, 512) else (2,)
         if self.router_fused_requested and self.router_fused is None:
             self._build_router_fused()
+        if self._early_fc1_serves(inter, 6, self.xpre):
+            self._get_engine(
+                inter, 1, swiglu_limit, False, False, False,
+                fuse_quant=True, fast_pack=True, xpre=True, early_fc1=True,
+            )
+            if not getattr(self, "_early_fc1_logged", False):
+                logger.info(
+                    "H54 early FC1 enabled for TP4 M=6 (%d clusters, h127=%d)",
+                    self.nclusters,
+                    self.early_fc1_h127,
+                )
+                self._early_fc1_logged = True
         # Finalizers (with and without shared add)
         self._get_fin(False)
         self._get_fin(True)
@@ -669,6 +716,8 @@ class MegaMoeFlashRuntime:
             fused.min_rows,
             fused.max_rows,
         )
+        if fused.verify:
+            logger.info("H54 SM103 verification router enabled, M %d..%d", fused.min_rows, fused.max_rows)
 
     def router_fused_serves(self, gate, hidden_states: torch.Tensor, routing_bias) -> bool:
         f = self.router_fused
@@ -685,6 +734,9 @@ class MegaMoeFlashRuntime:
             and routing_bias is not None
             and routing_bias.dtype == torch.float32
             and routing_bias.is_contiguous()
+            and routing_bias.numel() == 288
+            and w.data_ptr() % 16 == 0
+            and routing_bias.device == w.device == hidden_states.device == self.out_fp32.device
             and f.serves(gate, hidden_states)
         )
 
@@ -789,7 +841,10 @@ class MegaMoeFlashRuntime:
                     fused_gate, hidden_states, routing_bias, routed_scaling_factor
                 )
             xp = self.xpre and fq and fp
-            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
+            eng = self._get_engine(
+                inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
+                early_fc1=self._early_fc1_serves(inter, m, xp),
+            )
             if self.union_stats is not None:
                 self.union_stats.record(self.ids_buf, m)
             if self.union_dump is not None:

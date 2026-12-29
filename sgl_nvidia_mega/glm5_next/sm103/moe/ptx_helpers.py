@@ -212,6 +212,12 @@ def mapa_shared_cluster(addr, rank):
 
 
 @ptx_op()
+def st_async_f32(remote, remote_bar, a):
+    code = "st.async.shared::cluster.mbarrier::complete_tx::bytes.f32 [$0], $2, [$1];"
+    return code, "r,r,f", (Uint32(remote), Uint32(remote_bar), Float32(a))
+
+
+@ptx_op()
 def st_async_v4_f32(remote, remote_bar, a, b, c, d):
     code = (
         "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 "
@@ -590,6 +596,12 @@ def cvt_rn_bf16x2_f32(lo, hi):
 @ptx_arith(Int32)
 def popc(x):
     return "popc.b32 $0, $1;", "=r,r", (Uint32(x),)
+
+
+@ptx_op(Uint32)
+def match_any_sync(x):
+    """Mask of lanes with the same 32-bit key. All 32 lanes participate."""
+    return "match.any.sync.b32 $0, $1, 0xffffffff;", "=r,r", (Int32(x),)
 
 
 @ptx_arith(Int32)
