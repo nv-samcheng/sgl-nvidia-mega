@@ -564,13 +564,6 @@ def _launch_mega_moe_fp32(
     )
 
 
-_SE_MODE = os.environ.get("SGLANG_NVIDIA_MEGA_SE_MODE", "alt").strip().lower() or "alt"
-# early/serial only up to this many rows (K5 B<=2): at M=18/24 early costs +0.2/+0.26 ms (s5, router squeezed)
-_SE_EARLY_MAX_M = int(os.environ.get("SGLANG_NVIDIA_MEGA_SE_EARLY_MAX_M", "12") or 12)
-if _SE_MODE not in ("alt", "early", "serial"):
-    raise ValueError(f"SGLANG_NVIDIA_MEGA_SE_MODE must be alt|early|serial, got {_SE_MODE!r}")
-
-
 def _run_mega_moe_flash(
     self,
     hidden_states: torch.Tensor,
@@ -580,7 +573,6 @@ def _run_mega_moe_flash(
     skip_shared_experts: bool,
     topk_output: Any,
     router_logits: Optional[torch.Tensor] = None,
-    pre_shared: Any = None,
 ) -> Any:
     from sglang.srt.distributed.communication_op import (
         tensor_model_parallel_all_reduce,
@@ -609,16 +601,7 @@ def _run_mega_moe_flash(
         )
         fused_done = True
 
-    if pre_shared is not None:
-        # H47 SE_MODE early/serial: the shared expert was issued before the router (see
-        # _around_moe_forward_dual_stream); its alt-stream join (early) is the caller's.
-        out_fp32 = _launch_mega_moe_fp32(
-            rt, self, hidden_states, topk_output, router_logits, fused_done
-        )
-        shared_output, se_stream = pre_shared
-        if se_stream is not None:
-            current_stream.wait_stream(se_stream)
-    elif (
+    if (
         use_dual_stream
         and has_shared_output
         and getattr(self, "alt_stream", None) is not None
@@ -731,30 +714,6 @@ def _around_moe_forward_dual_stream(
             self, hidden_states, gemm_output_zero_allocator, *args, **kwargs
         )
 
-    # H47: SGLANG_NVIDIA_MEGA_SE_MODE places the shared expert (BF16 gate_up / act / down):
-    #   alt (default): alt stream, issued after the routed engine launch (stock order);
-    #   early: alt stream, forked before the router GEMV, so its GEMMs run under the router/route
-    #          chain (HBM mostly idle) and leave the SMs before the engine needs them;
-    #   serial: main stream, before the router. Same kernels and shapes in every mode (numerics unchanged).
-    pre_shared = None
-    se_mode = _SE_MODE
-    if (
-        se_mode != "alt"
-        and 0 < int(hidden_states.shape[0]) <= _SE_EARLY_MAX_M
-        and getattr(self, "num_fused_shared_experts", 0) == 0
-        and getattr(self, "shared_experts", None) is not None
-    ):
-        cur = torch.cuda.current_stream()
-        alt = getattr(self, "alt_stream", None)
-        if se_mode == "early" and alt is not None:
-            alt.wait_stream(cur)
-            with torch.cuda.stream(alt):
-                sh = self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
-            pre_shared = (sh, alt)
-        else:
-            sh = self._forward_shared_experts(hidden_states, gemm_output_zero_allocator)
-            pre_shared = (sh, None)
-
     if _h54_fused_route_ok(self, hidden_states):
         router_logits = None
         topk_output = _H54_FUSED_ROUTE
@@ -773,7 +732,6 @@ def _around_moe_forward_dual_stream(
         skip_shared_experts=False,
         topk_output=topk_output,
         router_logits=router_logits,
-        pre_shared=pre_shared,
     )
 
 
