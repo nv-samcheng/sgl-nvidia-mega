@@ -2376,19 +2376,6 @@ class KdaPersistLayer:
         self._built: set[int] = set()
         self.mcast8_ready = False
 
-    def clone_with_defs(self, defs: tuple) -> "KdaPersistLayer":
-        """The same layer's weights in another build (own scratch): H90's in-server bitwise check reference."""
-        return KdaPersistLayer(qkvbfg_weight=self.W, f_b_weight=self.Wfb, g_b_weight=self.Wgb, conv_weight=self.convw,
-                               a_log=self.alog, dt_bias=self.dtb, norm_weight=self.normw, o_proj_weight=self.Wo,
-                               lower_bound=self.lower_bound, eps=self.eps, defs=defs)
-
-    @property
-    def On(self) -> torch.Tensor:
-        """The last launch's normed core output [6, D] (LON: reads the generation counter, so it synchronizes)."""
-        if not self.lon:
-            return self._on
-        return self.On3[(int(self.ctl[0]) - 1) % 3]
-
     def precompile(self, tokens: int) -> None:
         if int(tokens) > 6:
             try:
