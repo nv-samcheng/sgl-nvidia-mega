@@ -235,12 +235,8 @@ def fi_low_m_preferred(n: int, k: int) -> bool:
     return (int(n), int(k)) in FI_LOW_M_PREFERRED
 
 
-def _env_on(name: str) -> bool:
-    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes")
-
-
 def _provisional_enabled() -> bool:
-    return _env_on(TP4_PROVISIONAL_ENV)
+    return os.environ.get(TP4_PROVISIONAL_ENV, "0").strip().lower() in ("1", "true", "yes")
 
 
 if _provisional_enabled():
