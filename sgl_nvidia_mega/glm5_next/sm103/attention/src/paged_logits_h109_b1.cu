@@ -56,6 +56,9 @@ struct Smem {
     Barrier full_kv[kKVStages], empty_kv[kKVStages];
     Barrier full_tmem[2], empty_tmem[2];
     uint32_t tmem_ptr;
+#if defined(SGL_GLM_VERIFY_BATCH)
+    uint4 batch;
+#endif
 };
 
 CUTLASS_DEVICE uint64_t gtimer() {
@@ -182,9 +185,15 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
     auto& smem = *reinterpret_cast<Smem*>(smem_buffer);
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane = ptx::get_lane_idx();
-    const uint32_t cta = blockIdx.x, grid = gridDim.x;
+    uint32_t cta = blockIdx.x, grid = gridDim.x;
     const bool prewait = flags & 1u;
+#ifdef SGL_GLM_VERIFY_STRIPED
+    // 1M real tokens / 4 tokens per pool / 128 keys per tile <= 2048
+    // tiles. On a full GB300 at most 16 tiles belong to each CTA.
+    constexpr bool dynamic = false;
+#else
     const bool dynamic = not (flags & 4u);
+#endif
     const bool skip_epi = flags & 8u, skip_mma = flags & 16u;
     unsigned long long* st = stamps ? stamps + cta * 8 : nullptr;
     if (st and threadIdx.x == 0) st[0] = gtimer();
@@ -214,7 +223,51 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
     }
     if (warp_idx == kAlloc)
         cute::TMEM::Allocator1Sm().allocate(kTmemCols, &smem.tmem_ptr);
+#if defined(SGL_GLM_VERIFY_BATCH)
+    // The last warp shares the preexisting setup barrier with the MMA and
+    // TMA producers. Reserve at least one CTA per request, including an
+    // empty padded request. The rest follow a prefix sum of 128-key tiles.
+    // A full warp can read all pooled lengths for five requests of MTP5.
+    if (warp_idx == 19) {
+        static_assert(kRows == 6);
+        cudaGridDependencySynchronize();
+        constexpr uint32_t mask = 0xffffffffu;
+        const uint32_t bs = flags >> 8;
+        const uint32_t len = lane < bs * kRows ? context_lens[lane] : 0u;
+        const uint32_t first = lane < bs ? lane * kRows : 0u;
+        uint32_t max_len = 0u;
+        #pragma unroll
+        for (uint32_t i = 0; i < kRows; ++i)
+            max_len = max(max_len, __shfl_sync(mask, len, first + i));
+        uint32_t prefix = lane < bs ? (max_len + kTileKeys - 1) / kTileKeys : 0u;
+        #pragma unroll
+        for (uint32_t i = 1; i <= 4; i <<= 1) {
+            const uint32_t part = __shfl_up_sync(mask, prefix, i);
+            if (lane >= i) prefix += part;
+        }
+        const uint32_t total = __shfl_sync(mask, prefix, bs - 1);
+        const uint32_t end = (total == 0u || SGL_GLM_VERIFY_BATCH == 1)
+            ? (lane + 1) * gridDim.x / bs
+            : lane + 1 + (gridDim.x - bs) * prefix / total;
+        const uint32_t b = __popc(__ballot_sync(mask, lane < bs && blockIdx.x >= end));
+        const uint32_t lo = __shfl_sync(mask, end, b > 0 ? b - 1 : 0);
+        const uint32_t hi = __shfl_sync(mask, end, b);
+        const uint32_t base = b > 0 ? lo : 0u;
+        const uint32_t n = __shfl_sync(mask, max_len, b);
+        if (lane == 0) smem.batch = make_uint4(b, blockIdx.x - base, hi - base, n);
+    }
+#endif
     __syncthreads();
+#if defined(SGL_GLM_VERIFY_BATCH)
+    const uint4 group = smem.batch;
+    cta = group.y;
+    grid = group.z;
+    const uint32_t start_row = group.x * kRows;
+    block_table += static_cast<uint64_t>(start_row) * block_table_width;
+    logits += static_cast<uint64_t>(start_row) * logits_stride;
+#else
+    constexpr uint32_t start_row = 0;
+#endif
     if (st and threadIdx.x == 0) st[1] = gtimer();
 
     constexpr uint32_t kSpecRegs = 56, kMathRegs = 104;
@@ -225,9 +278,21 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
             // ---------------- producer ----------------
             if (not prewait) cudaGridDependencySynchronize();
             // lanes 0..3: pages of the static tiles c, c + grid; lane 0: the first grab; all: the length
+#ifdef SGL_GLM_VERIFY_STRIPED
+            // Each lane reads one of this CTA's first 32 page IDs. The
+            // tail loop below also covers grids smaller than 128 SMs.
+            const uint32_t sp = 2 * (cta + (lane >> 1) * grid) + (lane & 1);
+#if defined(SGL_GLM_VERIFY_BATCH)
+            const uint32_t len = group.w;
+#else
+            const uint32_t len = __ldg(context_lens + (kRows - 1));
+#endif
+            const uint32_t spec = sp < block_table_width ? __ldg(block_table + sp) : 0u;
+#else
             const uint32_t sp = lane < 2 ? 2 * cta + lane : 2 * (cta + grid) + (lane - 2);
             const uint32_t len = __ldg(context_lens + (kRows - 1));
             const uint32_t spec = (lane < 4 and sp < block_table_width) ? __ldg(block_table + sp) : 0u;
+#endif
             uint32_t grab = 0;
             if (dynamic and lane == 0) grab = atomicAdd(sched, 2u);
             const uint32_t np = (len + kPage - 1) / kPage;
@@ -248,8 +313,8 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
             auto load_q = [&]() {
                 if (cute::elect_one_sync()) {
                     tma::copy<kHeadDim, UMMA_N, 0>(&tensor_map_q, &smem.full_q,
-                                                    reinterpret_cast<cutlass::float_e4m3_t*>(smem.q), 0, 0);
-                    tma::copy<kHeads, kRows, 0>(&tensor_map_weights, &smem.full_q, smem.w, 0, 0);
+                                                    reinterpret_cast<cutlass::float_e4m3_t*>(smem.q), 0, start_row * kHeads);
+                    tma::copy<kHeads, kRows, 0>(&tensor_map_weights, &smem.full_q, smem.w, 0, start_row);
                     smem.full_q.arrive_and_expect_tx(kQBytes + kRows * kHeads * 4);
                 }
                 __syncwarp();
@@ -285,7 +350,21 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
                     base = __shfl_sync(0xffffffffu, nxt, 0);
                 }
             } else {
+#ifdef SGL_GLM_VERIFY_STRIPED
+                // No scheduler atomics and no page-table dependencies within
+                // the main issue loop. Keep the first two tiles before the
+                // optional grid dependency wait, as in the original kernel.
+                for (uint32_t j = 2; j < 16; ++j) {
+                    const uint32_t f = cta + j * grid;
+                    if (f >= T) break;
+                    const uint32_t c0 = __shfl_sync(0xffffffffu, spec, 2 * j);
+                    const uint32_t c1 = __shfl_sync(0xffffffffu, spec, 2 * j + 1);
+                    put(f, c0, c1, j >= kKVStages);
+                }
+                for (uint32_t f = cta + 16 * grid; f < T; f += grid) {
+#else
                 for (uint32_t f = cta + 2 * grid; f < T; f += grid) {
+#endif
                     const uint32_t pg = 2 * f + lane;
                     const uint32_t cc = (lane < 2 and pg < np) ? __ldg(block_table + pg) : 0u;
                     put(f, __shfl_sync(0xffffffffu, cc, 0), __shfl_sync(0xffffffffu, cc, 1), true);
@@ -350,7 +429,11 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
         const uint32_t wg = warp_idx / 4, pair = wg / 2, half = wg % 2;
         const uint32_t key = (warp_idx % 4) * 32 + lane;
         cudaGridDependencySynchronize();
+#if defined(SGL_GLM_VERIFY_BATCH)
+        const uint32_t len = group.w;
+#else
         const uint32_t len = __ldg(context_lens + (kRows - 1));
+#endif
         const uint32_t np = (len + kPage - 1) / kPage;
         bool have_q = false;
         for (uint32_t k = pair; ; k += 2) {

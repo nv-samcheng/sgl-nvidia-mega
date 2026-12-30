@@ -79,13 +79,19 @@ static void cluster_mode_init() {
     // XFIRST=1, EARLY_PDL=1.
     const int h106 = env_int("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL", 0) ? 15 : 0;
     if (h106 && (g_cl.flags & 518) == 518 && !(g_cl.flags & 32)) g_cl.flags |= h106 << 10;
+    if (env_int("SGLANG_NVIDIA_MEGAKERNEL_TP4_MHC_PIPE", 0) == 1)
+        g_cl.flags |= 1 << 14;
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_RELAY", 0) == 1) g_cl.flags |= 1 << 15;
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_MULTI_DIRECT", 0) == 1) g_cl.flags |= 1 << 17;
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_WIDE", 0) == 1) g_cl.flags |= 5 << 24;
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_RPC_PUSH", 0) == 1) g_cl.flags |= 2 << 20;
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
 
 static void cluster_prepare(int world_size) {
     g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
-    g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size);
+    g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size, g_cl.flags);
     {
         const int cv = env_int("SGLANG_NVIDIA_MEGA_ARMHC_WS_CARVEOUT", -1);
         if (cv >= 0 && oneshot_ar_mhc::set_ws_carveout(cv) != cudaSuccess) cudaGetLastError();
@@ -153,8 +159,20 @@ static int cluster_rpc(int M, int world_size, bool use_pdl, int64_t splits_k_ove
     return 0;
 }
 
+// Above the regular cluster ceiling keep the K=8 split and permit raw
+// coefficients to pass between boundaries. This does not require clusters.
+static int wide_tp4_mode(int m, int ws, bool pdl, int64_t sk) {
+    cluster_mode_init();
+    if (ws != 4 || !pdl || !g_cl.enabled || m < 29 || m > 32 || (sk > 0 && sk != 8)) return 0;
+    switch ((g_cl.flags >> 24) & 7) {
+        case 5: return 5;
+        default: return 0;
+    }
+}
+
 static bool cluster_path_ok(int M, int world_size, bool use_pdl, int64_t splits_k_override) {
-    return cluster_rpc(M, world_size, use_pdl, splits_k_override) > 0;
+    return wide_tp4_mode(M, world_size, use_pdl, splits_k_override) ||
+           cluster_rpc(M, world_size, use_pdl, splits_k_override) > 0;
 }
 
 static cudaError_t dispatch_ar_mhc(
@@ -163,6 +181,17 @@ static cudaError_t dispatch_ar_mhc(
     oneshot_ar_mhc::OneshotArMhcParams p = p_in;
     const int cf = g_next_comb_flags;
     g_next_comb_flags = 0;
+    const int wide = wide_tp4_mode(p.M, st.world_size, use_pdl, splits_k_override);
+    if (wide) {
+        p.comb_in_raw = cf & 1;
+        p.comb_out_raw = (cf >> 1) & 1;
+        switch (wide) {
+            case 5:
+                if (deferred_mode == 2) return oneshot_ar_mhc::launch_oneshot_ar_mhc_impl<4, 8, true, 2, 5>(p, stream);
+                if (deferred_mode == 1) return oneshot_ar_mhc::launch_oneshot_ar_mhc_impl<4, 8, true, 1, 5>(p, stream);
+                return oneshot_ar_mhc::launch_oneshot_ar_mhc_impl<4, 8, true, 0, 5>(p, stream);
+        }
+    }
     const int rpc = cluster_rpc(p.M, st.world_size, use_pdl, splits_k_override);
     if (st.world_size == 8 && rpc < 1) {
         g_next_comb_flags = 0;

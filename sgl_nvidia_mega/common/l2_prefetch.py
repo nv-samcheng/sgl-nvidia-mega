@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import logging
 import os
 from typing import Iterable, List, NamedTuple, Optional, Sequence
 
@@ -328,6 +329,122 @@ def fast_precompile(device_index: Optional[int] = None) -> None:
     _fast_kernel(torch.cuda.current_device() if device_index is None else device_index)
 
 
+# Optional SM103 PL2 issuer.  The eager planner cuts each weight span into
+# disjoint tiles.  A CTA takes a single 16-byte descriptor from launch
+# parameters.  Its warps issue lines for eight segments each, with no loop
+# over other weights, integer division or fetch from a global range table.
+# Set SGLANG_NVIDIA_MEGA_L2_PREFETCH_TILED=1 before building the plans.
+# Set it to 2 to additionally specialize fully populated, ten-line DSA
+# periods.  The addresses are always calculated from the live plan.
+# Only mode pl2 with automatic CTA count is eligible.  Other modes and
+# unrepresentable plans continue to use the existing table-driven kernel.
+_TILE_SEGMENTS = 128
+_TILE_CAPACITY = 256
+_TILE_THREADS = 4 * _TILE_SEGMENTS
+_TILE_SOURCE = r"""
+using u64 = unsigned long long;
+struct Tile { u64 base; unsigned period; unsigned short segments, lines; };
+struct Plan { Tile tiles[256]; };
+static_assert(sizeof(Plan) == 4096, "bad launch parameter layout");
+extern "C" __global__ void __launch_bounds__(512) l2_pl2_tiles(const __grid_constant__ Plan plan) {
+    const Tile t = plan.tiles[blockIdx.x];
+    const unsigned s = threadIdx.x >> 2;
+    const unsigned col = threadIdx.x & 3;
+    if (s >= t.segments) return;
+    const u64 base = t.base + u64(s) * t.period;
+    #pragma unroll
+    for (unsigned i = 0; i < 32; i += 4) {
+        if (col + i < t.lines) {
+            const u64 addr = base + (col + i) * 128;
+            asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
+        }
+    }
+}
+"""
+
+
+_STRIP_SOURCE = r"""
+using u64 = unsigned long long;
+struct StripPlan { u64 bases[256]; };
+static_assert(sizeof(StripPlan) == 2048, "bad launch parameter layout");
+extern "C" __global__ void __launch_bounds__(256) l2_pl2_strips(const __grid_constant__ StripPlan plan) {
+    // Two lanes per 4 KiB period, exactly ten 128-byte lines.
+    const unsigned s = threadIdx.x >> 1;
+    const unsigned col = threadIdx.x & 1;
+    const u64 base = plan.bases[blockIdx.x] + s * 4096 + col * 128;
+    #pragma unroll
+    for (unsigned i = 0; i < 10; i += 2) {
+        const u64 addr = base + i * 128;
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(addr));
+    }
+}
+"""
+
+
+class _Tile(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_uint64), ("period", ctypes.c_uint32),
+                ("segments", ctypes.c_uint16), ("lines", ctypes.c_uint16)]
+
+
+def _plan_tiles(ranges: Sequence[Range]):
+    """Partition precisely the lines issued by mode pl2, including short last periods."""
+    tiles = []
+    for base, n, period, seg in ranges:
+        if n <= 0 or seg <= 0:
+            continue
+        if not (0 < period < 1 << 32 and base > 0 and base + n <= 1 << 64):
+            return None
+        seg = min(seg, period)
+        # head_ranges describes a contiguous span as 64 KiB periods.
+        if n <= seg or (seg == period and period % LINE == 0):
+            period = seg = 4096
+        if seg > 4096:
+            return None
+        full, tail = divmod(n, period)
+        lines = (seg + LINE - 1) // LINE
+        tail_lines = (min(tail, seg) + LINE - 1) // LINE
+        if tail_lines == lines:
+            full += 1
+            tail_lines = 0
+        count = (full + _TILE_SEGMENTS - 1) // _TILE_SEGMENTS
+        if len(tiles) + count + bool(tail_lines) > _TILE_CAPACITY:
+            return None
+        for i in range(0, full, _TILE_SEGMENTS):
+            tiles.append(_Tile(base + i * period, period, min(full - i, _TILE_SEGMENTS), lines))
+        if tail_lines:
+            tiles.append(_Tile(base + full * period, period, 1, tail_lines))
+    if not tiles:
+        return None
+    return len(tiles), (_Tile * _TILE_CAPACITY)(*tiles)
+
+
+def _plan_strips(tiles):
+    """Use only full 128-segment tiles with ten lines per 4 KiB period."""
+    count, descriptors = tiles
+    if any(t.period != 4096 or t.segments != 128 or t.lines != 10 for t in descriptors[:count]):
+        return None
+    return count, (ctypes.c_uint64 * _TILE_CAPACITY)(*(t.base for t in descriptors[:count]))
+
+
+@functools.lru_cache(maxsize=None)
+def _tile_kernel(device_index: int, strip: bool):
+    from sgl_nvidia_mega.common import jit
+
+    with torch.cuda.device(device_index):
+        try:
+            if strip:
+                source, symbol, threads = _STRIP_SOURCE, "l2_pl2_strips", 256
+            else:
+                source, symbol, threads = _TILE_SOURCE, "l2_pl2_tiles", _TILE_THREADS
+            cubin = jit.compile_source(source, symbol, "sm_103a", ("-std=c++17",))
+            kernel = jit.load(cubin, symbol, (threads, 1, 1), 0)
+        except (RuntimeError, OSError) as exc:
+            logging.getLogger(__name__).warning("PL2 tile setup failed, reverting to range table: %s", exc)
+            return None
+        logging.getLogger(__name__).info("SM103 PL2 %s ready on device %d", symbol, device_index)
+        return kernel
+
+
 class FastPlan:
     """Device-resident range table for ``l2_stream_ranges`` (build eagerly, outside capture)."""
 
@@ -337,6 +454,18 @@ class FastPlan:
         self.n = len(rows)
         self.nbytes = ranges_bytes(ranges)
         self.table = torch.tensor(rows if rows else [[0, 0, 0, 0]], dtype=torch.int64, device=device)
+        self.tiles = None
+        tiled = os.getenv("SGLANG_NVIDIA_MEGA_L2_PREFETCH_TILED")
+        if (tiled in ("1", "2")
+                and self.table.is_cuda and torch.cuda.get_device_capability(self.table.device) == (10, 3)
+                and not torch.cuda.is_current_stream_capturing()):
+            self.tiles = _plan_tiles(ranges)
+            if self.tiles is not None:
+                strip = _plan_strips(self.tiles) if tiled == "2" else None
+                self.tiles = strip or self.tiles
+                self.tile_kernel = _tile_kernel(self.table.device.index, strip is not None)
+                if self.tile_kernel is None:
+                    self.tiles = None
 
 
 def fast_prefetch(plan: FastPlan, stream: Optional[torch.cuda.Stream] = None, mode: str = "ld",
@@ -348,6 +477,16 @@ def fast_prefetch(plan: FastPlan, stream: Optional[torch.cuda.Stream] = None, mo
 
     stream = stream if stream is not None else torch.cuda.current_stream()
     dev = stream.device.index if stream.device.index is not None else torch.cuda.current_device()
+    if plan.tiles is not None and mode == "pl2" and ctas <= 0 and dev == plan.table.device.index:
+        grid, tiles = plan.tiles
+        params = (ctypes.c_void_p * 1)(ctypes.addressof(tiles))
+        cu = jit.driver()
+        jit.check(
+            cu.cuLaunchKernel(plan.tile_kernel.function, grid, 1, 1, *plan.tile_kernel.block, 0,
+                              cu.CUstream(stream.cuda_stream), ctypes.addressof(params), 0),
+            "cuLaunchKernel(SM103 PL2)",
+        )
+        return
     kernel = _fast_kernel(dev)
     if ctas <= 0:
         ctas = torch.cuda.get_device_properties(dev).multi_processor_count

@@ -74,15 +74,21 @@ def _smem_bytes(mtiles: int) -> int:
 
 
 @cache
-def load_router_route(device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True):
+def load_router_route(
+    device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True, verify: bool = False
+):
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
         major, minor = torch.cuda.get_device_capability(device)
         options = ("-std=c++17", f"-DRR_MTILES={mtiles}", f"-DRR_PROF={int(prof)}", f"-DRR_FAST_TOPK={int(fast_topk)}")
+        if verify:
+            if mtiles != 1 or not fast_topk or (major, minor) != (10, 3):
+                raise ValueError("H54 verify specialization requires SM103, fast_topk and one token tile")
+            options += ("-DRR_VERIFY=1",)
         cubin = _compile_source(
             SOURCE.read_text(),
-            f"glm5_router_route_m{mtiles}{'_prof' if prof else ''}{'' if fast_topk else '_slowtopk'}",
+            f"glm5_router_route_m{mtiles}{'_verify' if verify else ''}{'_prof' if prof else ''}{'' if fast_topk else '_slowtopk'}",
             f"sm_{major}{minor}a",
             options,
         )
@@ -131,8 +137,16 @@ class FusedRouterRoute:
         self.min_rows = int(min_rows)
         self.max_rows = int(max_rows)
         idx = device.index if device.index is not None else torch.cuda.current_device()
+        self.verify = (
+            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_VERIFY_ROUTER", "").strip() == "1"
+            and fast_topk
+            and 5 <= self.min_rows <= self.max_rows <= 8
+            and torch.cuda.get_device_capability(idx) == (10, 3)
+        )
         self.kernels = {
-            mt: load_router_route(idx, mt, prof, fast_topk) for mt in (1, 2) if 8 * (mt - 1) < self.max_rows
+            mt: load_router_route(idx, mt, prof, fast_topk, self.verify)
+            for mt in (1, 2)
+            if 8 * (mt - 1) < self.max_rows
         }
 
     @staticmethod

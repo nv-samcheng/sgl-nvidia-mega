@@ -21,8 +21,9 @@ def _load_extension(arch_override: Optional[str] = None):
     if _EXT is not None:
         return _EXT
     _EXT = load_sm103_cpp_extension(
-        name="eh_norm_sm103_ext",
-        build_subdir="eh_norm_sm103",
+        # SGLang can preload its own eh_norm_sm103_ext without the indexed ABI.
+        name="glm5_next_eh_norm_sm103_ext",
+        build_subdir="glm5_next_eh_norm_sm103",
         sources=[str(_THIS_DIR / "eh_norm_sm103.cu")],
         arch_override=arch_override,
     )
@@ -57,6 +58,19 @@ def eh_norm_sm103_supported(
         and inputs_embeds.stride(1) == 1
         and previous_hidden.stride(1) == 1
     )
+
+
+def indexed_eh_tp4(
+    ids: torch.Tensor,
+    source: torch.Tensor,
+    weight: torch.Tensor,
+    rank: int,
+    eps: float,
+    *,
+    early: bool = False,
+) -> torch.Tensor:
+    """Gather from the full embedding on ranks 0/1 or read previous hidden on 2/3."""
+    return _load_extension().indexed_eh_tp4(ids, source, weight, rank, float(eps), early)
 
 
 def fused_eh_norm_sm103(

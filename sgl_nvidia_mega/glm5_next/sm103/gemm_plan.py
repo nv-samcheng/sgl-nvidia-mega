@@ -103,7 +103,19 @@ PLAN: Tuple[Entry, ...] = (
     Entry(
         "lm_head",
         (38720, 4096),
-        (_tgv(1, 32, 1),),
+        # TP4 target verification at six logits per request. Restrict the
+        # alternate tiles to measured shapes. Keep the same K-order.
+        (
+            _tgv(1, 17, 1),
+            _tgv(18, 18, 13),
+            _tgv(19, 23, 1),
+            _tgv(24, 24, 26),
+            _tgv(25, 29, 1),
+            _tgv(30, 30, 26),
+            _tgv(31, 32, 1),
+        )
+        if os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY", "0") == "1"
+        else (_tgv(1, 32, 1),),
     ),
     # TP2 shared expert gate_up projection (2048 x 4096)
     Entry(

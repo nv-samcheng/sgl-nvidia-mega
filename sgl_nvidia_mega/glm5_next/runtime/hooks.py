@@ -187,6 +187,8 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
+_GLM53_DENSE_TP4 = os.getenv("SGLANG_OPT_GLM53_DENSE_TP4", "0") == "1"
+
 _INSTALLED_TARGETS: set[str] = set()
 _ACTIVE_SLOTS: set[str] = set()
 _INVOCATION_COUNTS: dict[str, int] = {}
@@ -606,6 +608,10 @@ def register_moe_flash_module(mlp: Any) -> None:
 
 def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
     _MHC_LAYER_STATES[id(layer)] = mhc_state
+    if _GLM53_DENSE_TP4 and not hasattr(layer.mlp, "experts"):
+        from ..sm103.glm53_dense_act import prepare
+
+        prepare(layer.mlp)
 
 
 def register_kda_router(linear_attn_module: Any, router: Any) -> None:
@@ -1323,7 +1329,18 @@ def _around_glm5_next_decoder_layer_forward(
     is_last = bool(self.ffn_boundary.plan.terminal)
     mlp_alloc = gemm_output_zero_allocator if hasattr(self.mlp, "experts") else None
     with get_forward().scoped(defer_moe_finalize=not is_last):
-        mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
+        mlp_out = None
+        if (
+            _GLM53_DENSE_TP4 and num_rows in (6, 12, 18, 24, 30) and not hasattr(self.mlp, "experts")
+            and forward_batch.forward_mode.is_target_verify() and not get_forward().sp_active
+        ):
+            from ..sm103.glm53_dense_act import try_mlp
+
+            mlp_out = try_mlp(self.mlp, x_normed)
+            if mlp_out is not None:
+                _record_invocation("dense_tp4")
+        if mlp_out is None:
+            mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
 
     # Every prefetch of this layer retired long ago; join so a graph capture closes cleanly.
     _pf_join()
@@ -2066,10 +2083,23 @@ def _around_bf16_low_m_autotune(
     return original(x, weight, bias, out)
 
 
+_REPORTED_LM_HEAD_TACTICS: set[int] = set()
+
+
 def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
     if "gemm_tgv" in _ACTIVE_SLOTS and _GEMM_PLAN is not None:
         tactic = _GEMM_PLAN.tgv_tactic(m, n, k)
         if tactic is not None:
+            if (
+                n == 38720
+                and k == 4096
+                and m in (18, 24, 30)
+                and m not in _REPORTED_LM_HEAD_TACTICS
+                and os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY") == "1"
+                and torch.cuda.is_current_stream_capturing()
+            ):
+                _REPORTED_LM_HEAD_TACTICS.add(m)
+                logger.info("GLM TP4 LM head capture rows=%s TGV=%s", m, tactic)
             return tactic
     return original(m, n, k)
 
@@ -2281,11 +2311,15 @@ def _around_stage_boundary_finish(
             did_prune = False
             # H124 (SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT=1): partial + residual rows in one launch (bit-identical copies).
             rs = getattr(forward_batch, "residual_stream", None)
-            part = getattr(hidden_states, "partial", None)
+            # At the TP4 stage boundary partials can arrive as plain tensors.
+            plain = isinstance(hidden_states, torch.Tensor)
+            part = hidden_states if plain else getattr(hidden_states, "partial", None)
             if (
                 _H124_ROWSEL
                 and isinstance(part, torch.Tensor)
-                and not isinstance(hidden_states, torch.Tensor)
+                and (not plain or (
+                    1 <= sel.numel() <= 5 and part.shape == (6 * sel.numel(), 4096)
+                ))
                 and sel.numel() < part.shape[0]
                 and rs is not None
                 and isinstance(rs.residual, torch.Tensor)
@@ -2295,7 +2329,7 @@ def _around_stage_boundary_finish(
 
                 got = gather_rows2(part, rs.residual, sel)
                 if got is not None:
-                    hidden_states = dataclasses.replace(hidden_states, partial=got[0])
+                    hidden_states = got[0] if plain else dataclasses.replace(hidden_states, partial=got[0])
                     rs.residual = got[1]
                     _record_invocation("draft_rowselect")
                     return original(self, hidden_states, forward_batch, *args, **kwargs)
