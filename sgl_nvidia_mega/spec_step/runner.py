@@ -500,8 +500,6 @@ def _h137_take():
 # H79 (sglang/srt/speculative/h79_glue.py): runtime A/B switch file, and the prelude that also
 # does the mamba-track gather (needs the H44 prelude: H27 host ints + fused input copy).
 _H79_AB = bool(os.environ.get("SGLANG_OPT_SPEC_AB_SWITCH_FILE", ""))
-# H88 DIAG (sglang/srt/speculative/h88_glue.py): %globaltimer stamps around the step graph.
-_H88_STAMP = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_STAMPS", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _h79_first_decode(batch) -> bool:
@@ -1008,10 +1006,6 @@ class EagleStepCudaGraphRunner:
     def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
         self._h137_folds = _h137_take()
-        if _H88_STAMP:
-            from sglang.srt.speculative import h88_glue
-
-            h88_glue.stamp(0)
         h79 = None
         if self._small_copy is not None and _h79_prelude_wanted():
             from sglang.srt.speculative import h79_glue as h79
@@ -1355,10 +1349,6 @@ class EagleStepCudaGraphRunner:
                     capture_error_mode="thread_local",
                 ),
             ):
-                if _H88_STAMP:
-                    from sglang.srt.speculative import h88_glue
-
-                    h88_glue.stamp(2)
                 # The replay runs the barrier (_GrammarStep._build_mask), not the capture.
                 target_worker = self.worker.target_worker
                 barrier, target_worker.sampling_barrier = (
@@ -1426,8 +1416,6 @@ class EagleStepCudaGraphRunner:
                         target[0], capture_batch.req_pool_indices, result.new_seq_lens
                     )
                     h44_fm = target[0]
-                if _H88_STAMP:
-                    h88_glue.stamp(3)
                 _check_host_copies()
                 _h79_dot_dump(context.stream)
         finally:
@@ -1732,14 +1720,8 @@ class EagleStepCudaGraphRunner:
 
         self._live_batch, self._live_grammar_barrier = batch, grammar_barrier
         try:
-            if _H88_STAMP:
-                from sglang.srt.speculative import h88_glue
-
-                h88_glue.stamp(1)
             with graph_pool_replay_scope():
                 step.graph.replay()
-            if _H88_STAMP:
-                h88_glue.stamp_report()
         finally:
             self._live_batch = self._live_grammar_barrier = None
         step.num_replays += 1

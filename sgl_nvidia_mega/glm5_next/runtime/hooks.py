@@ -256,8 +256,7 @@ def _log_handback_once(slot: str, reason: str) -> None:
 #                                          l2_prefetch.l2_stream_ranges (R2, kbench7)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_CTAS    CTAs of the many-CTA issuer (default 0 = one per SM)
 #   SGLANG_NVIDIA_MEGA_L2_PREFETCH_ATTN_OPROJ  1 = the KDA attn point also prefetches the KDA o_proj
-#                                          after qkvbfg (for when the oproj point cannot fire, e.g.
-#                                          SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1)
+#                                          after qkvbfg when the oproj point cannot fire
 L2_PREFETCH_ENV = "SGLANG_NVIDIA_MEGA_L2_PREFETCH"
 _PF_STATE: dict[str, Any] = {}
 _PF_PLANS: dict[tuple[int, str], list] = {}
@@ -384,8 +383,6 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
             ranges = l2_prefetch.head_ranges(spans, cfg["budget"])
         else:
             ranges = l2_prefetch.strided_ranges(spans, cfg["budget"])
-        if point == "attn" and not getattr(module, "is_linear_attn", False) and _h151_on():
-            _H151.setdefault("keys", set()).add(key)  # a DSA layer: gets the top-k code prefetch once resolved
         if cfg["issuer"] != "legacy":
             ranges = l2_prefetch.FastPlan(ranges, torch.device("cuda", torch.cuda.current_device()))
             if ranges.n == 0:
@@ -398,209 +395,12 @@ def _pf_issue(module: Any, point: str, num_rows: int) -> None:
         return
     pf.issue(ranges)
     _record_invocation("l2_prefetch")
-    if key in _H151.get("keys", ()) and _h151_ready():
-        # H151: the top-k code lines, per-line prefetch.global.L2::evict_last (legacy issuer), after the
-        # weights on the same side stream (~20 us before the top-k; evict_last keeps them through the
-        # layer's weight stream: H151 p2 t5 arm D)
-        from sgl_nvidia_mega.common import l2_prefetch
-
-        l2_prefetch.prefetch(_H151["ranges"], pf.stream, use_bulk=False, max_ctas=16)
-        _record_invocation("h151_code_prefetch")
-
-
-# ---------------------------------------------------------------------------
-# H151: L2 prefetch of the DSA indexer top-k's own SASS (SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH=1)
-# ---------------------------------------------------------------------------
-# The served top-k (sglang topk_v2 module, topk_small_batch_cluster_kernel<PDL, KPOOL, 16, 1>) runs once per
-# DSA layer; between two DSA layers its code is evicted from L2, and its first instructions are fetched
-# from HBM (~3 us/call at 550k, H121 K4 / H151 p2). Its code range is appended to the attn-point prefetch
-# table of every DSA layer, so the bytes reach L2 under the FFN->Attn boundary. Nothing is computed or
-# written: every result is bit-identical with it on or off. The code VA comes from the CUDA Sanitizer API
-# (common/codepf.py), subscribed at hook install and unsubscribed as soon as the range is read, i.e. before
-# any graph capture: no sanitizer callback is live while serving.
-_H151: dict[str, Any] = {}
-
-
-def _h151_on() -> bool:
-    on = _H151.get("on")
-    if on is None:
-        import os
-
-        on = os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH", "0").strip() not in ("", "0")
-        _H151["on"] = on
-    return on
-
-
-def _h151_init() -> None:
-    if not _h151_on() or "init" in _H151:
-        return
-    try:
-        from sgl_nvidia_mega.common import codepf
-
-        _H151["init"] = codepf.init("topk_small_batch_cluster_kernel")
-    except Exception as e:  # never fatal: the feature just stays off
-        _H151["init"] = -100
-        logger.warning("H151 code prefetch: sanitizer init failed (%s); off", e)
-
-
-def _h151_ready() -> bool:
-    """True once the top-k code ranges are known. Resolution runs on eager calls only (never inside a capture);
-    a capture that happens before it gets no code prefetch (logged)."""
-    code = _H151.get("ranges")
-    if code is None:
-        if torch.cuda.is_current_stream_capturing():
-            if not _H151.get("cap_warned"):
-                _H151["cap_warned"] = True
-                logger.warning("H151 code prefetch: a graph capture began before the top-k range was resolved")
-            return False
-        code = _h151_code_ranges()
-    return bool(code)
-
-
-def _h151_code_ranges() -> Optional[list]:
-    """The top-k code Ranges, or None while the module is not loaded yet (the caller retries)."""
-    if "ranges" in _H151:
-        return _H151["ranges"]
-    from sgl_nvidia_mega.common import codepf, l2_prefetch
-
-    if _H151.get("init", -1) != 0:
-        _H151["ranges"] = []
-        return []
-    import os
-
-    must = [m for m in os.environ.get("SGLANG_NVIDIA_MEGA_TOPK_CODE_L2_PREFETCH_FUNCTIONS", "topk_small_batch_cluster_kernel,TopKModeE3ELj16ELj1E").split(",") if m]
-    found = codepf.ranges(must)
-    if not found:
-        _H151["tries"] = _H151.get("tries", 0) + 1
-        if _H151["tries"] in (1, 64):
-            logger.info("H151 code prefetch: top-k not resolved yet (try %d, modules %s, candidates %s, errors %s)",
-                        _H151["tries"], codepf.stats(), codepf.candidates("topk_small_batch_cluster_kernel")[:8],
-                        codepf.last_errors()[:4])
-        if _H151["tries"] < 4096:
-            return None
-        logger.warning("H151 code prefetch: top-k kernel not found after %d tries (%s, %s); off", _H151["tries"],
-                       codepf.stats(), codepf.last_errors()[:4])
-        codepf.stop()
-        _H151["ranges"] = []
-        return []
-    out = []
-    for name, pc, size in found:
-        base = pc & ~127
-        n = (size + (pc - base) + 127) & ~127
-        out.append(l2_prefetch.Range(base, n, l2_prefetch.MAX_BULK_BYTES, l2_prefetch.MAX_BULK_BYTES))
-    rc = codepf.stop()  # no sanitizer callback stays live
-    l2_prefetch.precompile(torch.cuda.current_device())  # the legacy per-line issuer (eager, outside capture)
-    _H151["ranges"] = out
-    if _is_rank0():
-        logger.info("H151 code prefetch on: %s (%d B), sanitizer unsubscribed rc=%s",
-                    [n[:90] for n, _, _ in found], sum(r.nbytes for r in out), rc)
-    return out
 
 
 def _pf_join() -> None:
     pf = _PF_STATE.get("pf")
     if pf is not None:
         pf.join()
-    ipf = _IDXK_STATE.get("pf")
-    if ipf is not None:
-        ipf.join()
-
-
-# ---------------------------------------------------------------------------
-# H87: L2 prefetch of the next DSA layer's live pooled index-K pages (opt-in, bit-exact by construction)
-# ---------------------------------------------------------------------------
-# SGLANG_NVIDIA_MEGA_IDXK_L2PF=1: at the FFN(L-1) -> Attn(L) AR+mHC boundary of a DSA layer whose indexer
-# runs, a side stream prefetches into L2 the request's pooled index-K pages of layer L (from the indexer's
-# own 64-token page table and seq lens), so the paged-MQA logits read them from L2. Prefetch only: nothing
-# is written, every output is bit-identical with it on or off.
-#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MODE   pl2 (default) | pl2last | bulk
-#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_CTAS   CTAs per request (default 32)
-#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_M  only forwards with <= this many rows (default 16)
-#   SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_PAGES  cap on pooled pages per request, newest kept (default 0 = all)
-_IDXK_STATE: dict[str, Any] = {}
-
-
-def _idxk_config() -> Optional[dict[str, Any]]:
-    cfg = _IDXK_STATE.get("cfg")
-    if cfg is not None:
-        return cfg or None
-    import os
-
-    if os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF", "0").strip().lower() not in ("1", "true", "yes"):
-        _IDXK_STATE["cfg"] = {}
-        return None
-    cfg = {
-        "mode": os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MODE", "pl2").strip() or "pl2",
-        "ctas": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_CTAS", "32") or 32),
-        "max_m": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_M", "16") or 16),
-        "max_pages": int(os.environ.get("SGLANG_NVIDIA_MEGA_IDXK_L2PF_MAX_PAGES", "0") or 0),
-    }
-    from sgl_nvidia_mega.common import idxk_prefetch
-
-    if cfg["mode"] not in idxk_prefetch.MODES:
-        cfg["mode"] = "pl2"
-    _IDXK_STATE["cfg"] = cfg
-    if _is_rank0():
-        logger.info("NVIDIA megakernel: GLM-5.3-Flash index-K L2 prefetch (H87) on: %s", cfg)
-    return cfg
-
-
-def _idxk_issue(layer: Any, forward_batch: Any, prev_topk_indices: Any, num_rows: int) -> None:
-    cfg = _idxk_config()
-    if cfg is None or _IDXK_STATE.get("off") or num_rows <= 0 or num_rows > cfg["max_m"]:
-        return
-    if getattr(layer, "is_linear_attn", False):
-        return
-    attn = getattr(layer, "self_attn", None)
-    indexer = getattr(attn, "indexer", None)
-    if indexer is None or not hasattr(indexer, "index_kpool"):
-        return
-    mode = forward_batch.forward_mode
-    if not (mode.is_target_verify() or mode.is_decode() or mode.is_draft_extend_v2()):
-        return
-    sri = getattr(attn, "should_run_indexer", None)
-    try:
-        if sri is not None and not sri(prev_topk_indices):
-            return
-        from sglang.srt.model_executor.forward_context import get_attn_backend, get_token_to_kv_pool
-
-        layer_id = attn.layer_id
-        md = get_attn_backend().get_indexer_metadata(layer_id, forward_batch)
-        pt = md.get_page_table_64()
-        sl = md.get_seqlens_int32()
-        pool = get_token_to_kv_pool()
-        buf = type(indexer)._get_index_k_read_buffer(pool, layer_id)
-        if buf.dim() != 2:
-            buf = buf.reshape(buf.shape[0], -1)
-        bs = int(getattr(forward_batch, "batch_size", 0) or sl.shape[0])
-        kpool = int(indexer.index_kpool)
-        tpp = int(getattr(pool, "index_page_size", 64))
-        if pt is None or sl is None or pt.dtype != torch.int32 or sl.dtype != torch.int32 or pt.dim() != 2:
-            raise RuntimeError(f"unexpected tables pt={getattr(pt, 'shape', None)} sl={getattr(sl, 'shape', None)}")
-        pf = _IDXK_STATE.get("pf")
-        if pf is None:
-            if torch.cuda.is_current_stream_capturing():
-                return  # first use must be eager (kernel compile)
-            from sgl_nvidia_mega.common import idxk_prefetch
-
-            idxk_prefetch.precompile(torch.cuda.current_device())
-            pf = idxk_prefetch.IdxkPrefetcher(
-                torch.device("cuda", torch.cuda.current_device()),
-                mode=cfg["mode"], ctas=cfg["ctas"], max_pages=cfg["max_pages"],
-            )
-            _IDXK_STATE["pf"] = pf
-        key = ("shape", tuple(pt.shape), tuple(sl.shape), bs, str(mode))
-        if key not in _LOGGED_FIRST_USE and _is_rank0():
-            _LOGGED_FIRST_USE.add(key)
-            logger.info(
-                "NVIDIA megakernel: H87 idxk L2 prefetch layer %s mode %s bs %d pt %s sl %s buf %s kpool %d",
-                layer_id, mode, bs, tuple(pt.shape), tuple(sl.shape), tuple(buf.shape), kpool,
-            )
-        pf.issue(pt, sl, bs, buf, kpool=kpool, tok_per_page=tpp)
-        _record_invocation("idxk_l2_prefetch")
-    except Exception as exc:  # never break the forward over a prefetch
-        _IDXK_STATE["off"] = True
-        logger.warning("NVIDIA megakernel: H87 idxk L2 prefetch turned off: %r", exc)
 
 
 def register_moe_flash_module(mlp: Any) -> None:
@@ -771,62 +571,6 @@ if _SE_MODE not in ("alt", "early", "serial"):
     raise ValueError(f"SGLANG_NVIDIA_MEGA_SE_MODE must be alt|early|serial, got {_SE_MODE!r}")
 
 
-# ---------------------------------------------------------------------------
-# H145 (SGLANG_NVIDIA_MEGA_MOE_FIRST_CALL_WARM): the first MoE engine call of a forward runs ~10 us long in every
-# nsys (TP8 and TP4). Every later engine accumulates into out_fp32 lines that the previous boundary kernel has
-# just read and zeroed (L2-hot); the first one (layer 3, after the dense layers and ~650 us of draft) finds them
-# cold since the previous forward's terminal finalize. Warm them by re-zeroing the (already zero) buffer:
-#   1: on a side stream forked at the first MoE layer's FFN(L-1)->Attn(L) boundary, joined before its engine;
-#   2: on the current stream right before the first MoE launch (probe only; serial).
-# Writes zeros into a zero buffer: outputs bit-identical.
-_H145_MOEWARM = int(os.environ.get("SGLANG_NVIDIA_MEGA_MOE_FIRST_CALL_WARM", "0") or 0)
-_H145_WARM = {"first_lid": None, "stream": None, "pending": False, "logged": False}
-
-
-def _h145_is_first_moe(layer) -> bool:
-    mlp = getattr(layer, "mlp", None)
-    if mlp is None or not hasattr(mlp, "experts"):
-        return False
-    lid = getattr(layer, "layer_id", None)
-    if not isinstance(lid, int) or lid < 1:
-        return False
-    if _H145_WARM["first_lid"] is None or lid < _H145_WARM["first_lid"]:
-        _H145_WARM["first_lid"] = lid  # the lowest MoE layer seen (the target's first; the draft's is higher)
-    return lid == _H145_WARM["first_lid"]
-
-
-def _h145_warm_fork(layer, num_rows: int) -> None:
-    if _H145_MOEWARM != 1 or num_rows <= 0 or num_rows > 32 or not _h145_is_first_moe(layer):
-        return
-    rt = get_mega_moe_flash_runtime()
-    if rt is None:
-        return
-    if _H145_WARM["stream"] is None:
-        _H145_WARM["stream"] = torch.cuda.Stream()
-    s = _H145_WARM["stream"]
-    s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(s):
-        rt.out_fp32.zero_()
-    _H145_WARM["pending"] = True
-    if not _H145_WARM["logged"]:
-        _H145_WARM["logged"] = True
-        logger.info("H145 MOEWARM=1: out_fp32 warmed on a side stream at layer %s", _H145_WARM["first_lid"])
-
-
-def _h145_warm_join(moe_module, rt, m: int) -> None:
-    if _H145_MOEWARM == 1:
-        if _H145_WARM["pending"]:
-            _H145_WARM["pending"] = False
-            torch.cuda.current_stream().wait_stream(_H145_WARM["stream"])
-    elif _H145_MOEWARM == 2 and 0 < m <= 32:
-        lid = getattr(moe_module, "layer_id", None)
-        if isinstance(lid, int) and lid >= 1:
-            if _H145_WARM["first_lid"] is None or lid < _H145_WARM["first_lid"]:
-                _H145_WARM["first_lid"] = lid
-            if lid == _H145_WARM["first_lid"]:
-                rt.out_fp32.zero_()
-
-
 def _run_mega_moe_flash(
     self,
     hidden_states: torch.Tensor,
@@ -846,8 +590,6 @@ def _run_mega_moe_flash(
     rt = get_mega_moe_flash_runtime()
     assert rt is not None
     m = int(hidden_states.shape[0])
-    if _H145_MOEWARM:
-        _h145_warm_join(self, rt, m)
     has_shared_output = (
         not skip_shared_experts
         and m > 0
@@ -1271,14 +1013,11 @@ def _around_glm5_next_decoder_layer_forward(
         if deferred is not None
         else int(hidden_states.shape[0])
     )
-    if _H145_MOEWARM == 1:
-        _h145_warm_fork(self, num_rows)
     if deferred is not None:
         # The boundary kernel is latency-bound: warm L2 with Attn(L)'s first weights meanwhile
         # (not for a persistent KDA layer: it streams its own qkvbfg weights under the boundary).
         if not _kda_persist_takes(getattr(self, "self_attn", None), num_rows):
             _pf_issue(self, "attn", num_rows)
-        _idxk_issue(self, forward_batch, prev_topk_indices, num_rows)
         prev_mhc_state, owed = deferred
         boundary_kw = dict(
             residual=stream.residual,
@@ -1415,29 +1154,6 @@ def _kda_lmk() -> int:
     return _KDA_LMK[0]
 
 
-# SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK=1: when the KDA backend is known to hand the verify back
-# for a static reason (the ReplaySSM request ring), hand the whole linear-attention forward back
-# at layer level instead. The layer-level hook path would otherwise run SGLang's verify with two
-# extra .contiguous() copies (f_a, g_a) and two separate f_b / g_b GEMMs, where SGLang's own
-# forward runs one strided bmm for both (fused_fg_b_proj). Same math (K=128 BF16 GEMMs, FP32
-# accumulate; only the cuBLAS kernel choice may differ), 3 kernels fewer per KDA layer.
-KDA_EARLY_HANDBACK_ENV = "SGLANG_NVIDIA_MEGA_KDA_EARLY_HANDBACK"
-_KDA_EARLY_HANDBACK = os.environ.get(KDA_EARLY_HANDBACK_ENV, "0").strip() not in ("", "0")
-
-
-def _kda_static_verify_handback(forward_batch: Any) -> Optional[str]:
-    backend = getattr(forward_batch, "attn_backend", None)
-    lin = getattr(backend, "linear_attn_backend", backend)
-    pool = getattr(lin, "state_pool", None)
-    if _kda_lmk() >= 1:
-        # lev3: the layer megakernel (KDA cluster level >= 1) takes the request ring itself;
-        # it supersedes the early handback (both target the same kernels), so never hand back here.
-        return None
-    if pool is not None and bool(getattr(pool, "replayssm_request_ring", False)):
-        return "replayssm_request_ring(layer-level early handback)"
-    return None
-
-
 def _linear_attn_handback_reason(
     module: Any, router: Any, hidden_states: torch.Tensor, forward_batch: Any
 ) -> Optional[str]:
@@ -1445,10 +1161,6 @@ def _linear_attn_handback_reason(
         return "forward_mode=idle"
     if not forward_batch.forward_mode.is_target_verify():
         return "forward_mode!=target_verify"
-    if _KDA_EARLY_HANDBACK:
-        static_reason = _kda_static_verify_handback(forward_batch)
-        if static_reason is not None:
-            return static_reason
     if getattr(forward_batch, "ragged_verify_layout", None) is not None:
         return "ragged_verify_layout"
     if getattr(forward_batch, "spec_info", None) is None:
@@ -2008,104 +1720,6 @@ def _gemm_plan_over_autotune() -> bool:
     )
 
 
-# ---------------------------------------------------------------------------
-# R2: PDL weight-preloading GEMVs (common/preload_gemv.py) for chosen BF16 shapes, opt-in.
-# ---------------------------------------------------------------------------
-# SGLANG_NVIDIA_MEGA_PRELOAD_GEMV = comma list of NxK weight shapes (per rank), or a preset
-#   tp4 = KDA o_proj 4096x2048, KDA qkvbfg 6416x4096, MLA o_proj 4096x4096, MLA q_b/wq_b 4096x1536
-#   tp2 = 4096x4096 (KDA o_proj), 12576x4096 (qkvbfg), 4096x8192 (MLA o_proj), 8192x1536, 4096x1536
-# Under CUDA-graph capture (where SGLang would run FlashInfer mm_bf16), bias-free M <= 8 calls on
-# those shapes run preload_gemv (weights fully resident: <= PRELOAD_GEMV_MAX_MB, default 20 MB)
-# or stream_gemv (larger weights; the first STAGES chunks per CTA preload). The weights load into
-# shared memory before griddepcontrol.wait, so the stream hides under the previous kernel ONLY if
-# that kernel triggers launch_dependents early: the AR+mHC cluster kernel with
-# SGLANG_NVIDIA_MEGA_ARMHC_EARLY_PDL=1 (wt-ar-mhc), the LMK KDA cluster kernel. Behind kernels that
-# trigger at their end (AR+mHC KERNEL 1, Triton/cuBLAS) it only streams after them like FI does.
-# Numerics: exact BF16 products, FP32 accumulate, fixed order: accumulation order only vs FI (Q2).
-#   SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_MAX_MB   preload (resident) vs stream cut, default 20
-#   SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_KC       stream chunk K (default 2048), _STAGES (default 2)
-PRELOAD_GEMV_ENV = "SGLANG_NVIDIA_MEGA_PRELOAD_GEMV"
-_PRELOAD_PRESETS = {
-    "tp4": "4096x2048,6416x4096,4096x4096,4096x1536",
-    "tp2": "4096x4096,12576x4096,4096x8192,8192x1536,4096x1536",
-}
-_PRELOAD_STATE: dict[str, Any] = {}
-
-
-def _preload_cfg() -> Optional[dict[str, Any]]:
-    cfg = _PRELOAD_STATE.get("cfg")
-    if cfg is not None:
-        return cfg or None
-    raw = os.environ.get(PRELOAD_GEMV_ENV, "").strip().lower()
-    if raw in ("", "0", "false", "no"):
-        _PRELOAD_STATE["cfg"] = {}
-        return None
-    shapes = set()
-    for tok in ",".join(_PRELOAD_PRESETS.get(t.strip(), t.strip()) for t in raw.split(",")).split(","):
-        tok = tok.strip()
-        if "x" in tok:
-            a, b = tok.split("x", 1)
-            shapes.add((int(a), int(b)))
-    cfg = {
-        "shapes": frozenset(shapes),
-        "max_bytes": int(float(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_MAX_MB", "20")) * (1 << 20)),
-        "kc": int(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_KC", "2048")),
-        "stages": int(os.environ.get("SGLANG_NVIDIA_MEGA_PRELOAD_GEMV_STAGES", "2")),
-        "ready": set(),
-    }
-    _PRELOAD_STATE["cfg"] = cfg
-    if _is_rank0():
-        logger.info("NVIDIA megakernel: GLM-5.3-Flash preload GEMV on: shapes=%s max_mb=%.1f kc=%d stages=%d",
-                    sorted(shapes), cfg["max_bytes"] / (1 << 20), cfg["kc"], cfg["stages"])
-    return cfg
-
-
-def _preload_gemv_bf16(x: torch.Tensor, weight: torch.Tensor, bias, out) -> Optional[torch.Tensor]:
-    cfg = _preload_cfg()
-    if cfg is None or bias is not None or weight.dim() != 2 or x.dim() < 2 or not x.is_contiguous():
-        return None
-    n, k = int(weight.shape[0]), int(weight.shape[1])
-    if int(x.shape[-1]) != k:
-        return None
-    x = x.view(-1, k)
-    if (n, k) not in cfg["shapes"]:
-        return None
-    m = int(x.shape[0])
-    if not 1 <= m <= 8 or x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
-        return None
-    if (x.stride(-1) != 1 or x.stride(0) % 8 or x.data_ptr() % 16 or not weight.is_contiguous()
-            or weight.data_ptr() % 16):
-        return None
-    from sgl_nvidia_mega.common import preload_gemv as pg
-
-    resident = n * k * 2 <= cfg["max_bytes"]
-    key = (n, k, resident)
-    capturing = torch.cuda.is_current_stream_capturing()
-    if key not in cfg["ready"]:
-        if capturing:
-            return None  # compile eagerly first (warm-up forwards precede every capture)
-        try:
-            if resident:
-                pg.precompile(k)
-            else:
-                pg._stream_kernel(torch.cuda.current_device(), k, min(cfg["kc"], k), cfg["stages"])
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("preload GEMV %dx%d unavailable: %s", n, k, exc)
-            cfg["shapes"] = frozenset(s for s in cfg["shapes"] if s != (n, k))
-            return None
-        cfg["ready"].add(key)
-    if not capturing:
-        return None  # eager calls keep SGLang's own path
-    o = out if out is not None and out.dtype == torch.bfloat16 and tuple(out.shape) == (m, n) \
-        and out.is_contiguous() else None
-    if resident:
-        y = pg.preload_gemv(x, weight, o)
-    else:
-        y = pg.stream_gemv(x, weight, o, kc=cfg["kc"], stages=cfg["stages"])
-    _record_invocation("preload_gemv")
-    return y
-
-
 def _around_bf16_low_m_autotune(
     original,
     x: torch.Tensor,
@@ -2113,10 +1727,6 @@ def _around_bf16_low_m_autotune(
     bias: Optional[torch.Tensor],
     out: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    if PRELOAD_GEMV_ENV in os.environ:
-        y = _preload_gemv_bf16(x, weight, bias, out)
-        if y is not None:
-            return y
     if not _gemm_plan_over_autotune():
         return original(x, weight, bias, out)
     if (
@@ -2437,7 +2047,6 @@ def install_target_hooks(slots: frozenset[str]) -> None:
     if not target_slots:
         return
     _ACTIVE_SLOTS.update(target_slots)
-    _h151_init()  # H151: before the first top-k launch, so the sanitizer sees its module load
 
     if "moe_flash" in target_slots:
         _register_once(
@@ -2475,7 +2084,7 @@ def install_target_hooks(slots: frozenset[str]) -> None:
             "sglang.srt.layers.logits_processor.LogitsProcessor._compute_lm_head",
             _around_compute_lm_head,
         )
-        if _gemm_plan_over_autotune() or _preload_cfg() is not None:
+        if _gemm_plan_over_autotune():
             _register_once(
                 "sglang.srt.layers.quantization.unquant._bf16_low_m_autotune",
                 _around_bf16_low_m_autotune,
