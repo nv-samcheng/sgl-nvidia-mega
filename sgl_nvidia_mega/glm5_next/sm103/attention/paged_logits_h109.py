@@ -170,8 +170,7 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
         raise ValueError("h109 logits b1: inputs outside the build")
     device = q.device
     kernel = load_kernel(device.index, rows, page, extra, b1=True)
-    aligned = -(-max_context_len // 256) * 256
-    aligned = -(-aligned // 512) * 512
+    aligned = -(-max_context_len // 512) * 512
     logits = torch.empty((rows, aligned), dtype=torch.float32, device=device)
     kc = k_cache if k_cache.dtype == torch.uint8 else k_cache.view(torch.uint8)
     kv_map, sf_kv_map = _kv_maps(kc)
