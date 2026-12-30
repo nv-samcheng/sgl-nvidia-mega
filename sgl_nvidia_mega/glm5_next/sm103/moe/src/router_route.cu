@@ -30,6 +30,19 @@
 // an engine that reads x before its own wait (H43 XPRE) stays correct; it reads ids/weights only
 // after its wait (this grid complete).
 
+// RR_GATE_WARP is an opt-in TP4 SM103 verification path. Each of nine
+// warps keeps two partner warps' weights and all four of their FP32 splits.
+// All other shapes keep the original 18-warp schedule.
+#if RR_SHARED_ENABLE
+#define RR_SHARED_PREFETCH 3
+#define RR_SHARED_TILE 65536
+#define RR_SHARED_STRIDE 1
+#else
+#define RR_SHARED_PREFETCH 0
+#endif
+#ifndef RR_GATE_WARP
+#define RR_GATE_WARP 0
+#endif
 #ifndef RR_MTILES
 #define RR_MTILES 1
 #endif
@@ -77,8 +90,8 @@ constexpr unsigned int kNumSplits = kStockWarps * kStockCluster;     // 32
 constexpr unsigned int kChunksPerSplit = kNumChunks / kNumSplits;    // 2
 constexpr unsigned int kCtas = 16;                                   // cluster size
 constexpr unsigned int kTilesPerCta = kTiles / 2;                    // 9
-constexpr unsigned int kWarps = kTilesPerCta * 2;                    // 18
-constexpr unsigned int kThreads = kWarps * kWarpThreads;             // 576
+constexpr unsigned int kWarps = kTilesPerCta * (RR_GATE_WARP ? 1 : 2);
+constexpr unsigned int kThreads = kWarps * kWarpThreads;
 constexpr unsigned int kMTiles = RR_MTILES;
 constexpr unsigned int kTokens = kMTiles * 8;
 constexpr unsigned int kSliceK = kK / kStockCluster;                 // 512 elements per rank
@@ -97,6 +110,16 @@ constexpr unsigned int kSizeX = kTokens * kXStride * 2;
 constexpr unsigned int kOffP = (kOffX + kSizeX + 15) / 16 * 16;
 constexpr unsigned int kSizeP = kTilesPerCta * 2 * kMTiles * 32 * 4 * 4;  // p2, p3 of the odd warps
 constexpr unsigned int kOffS = kOffP + kSizeP;
+#if RR_ROUTE_PRELOAD
+// The partner barrier retires every s_x read before the CTA writes s_s.
+// Four extra floats move each of the four adjacent token pairs eight banks apart.
+constexpr unsigned int kStageStride = kHalfN + 4;
+static_assert(kTokens * kStageStride * 4 <= kSizeX);
+constexpr unsigned int kStage = kOffX;
+#else
+constexpr unsigned int kStageStride = kHalfN;
+constexpr unsigned int kStage = kOffS;
+#endif
 constexpr unsigned int kSizeS = kTokens * kHalfN * 4;                     // S[r] per token, local tiles
 constexpr unsigned int kOffIn = kOffS + kSizeS;
 constexpr unsigned int kOffK = kOffIn + kInboxBytes;  // keys, then scores, [288] each (RR_FAST_TOPK)
@@ -113,6 +136,17 @@ __device__ __forceinline__ void LoadWords(Words& r, const unsigned short* p) {
   r.w[0] = a.x, r.w[1] = a.y, r.w[2] = a.z, r.w[3] = a.w;
   r.w[4] = b.x, r.w[5] = b.y, r.w[6] = b.z, r.w[7] = b.w;
 }
+
+#if RR_ROUTE_PRELOAD
+// Keep these reads of immutable router weights ahead of the producer wait.
+// In the stock build ptxas can sink ordinary read-only loads past ACQBULK.
+__device__ __forceinline__ void PreloadWeights(Words& r, const unsigned short* p) {
+  asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r.w[0]), "=r"(r.w[1]), "=r"(r.w[2]), "=r"(r.w[3]) : "l"(p) : "memory");
+  asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4+16];"
+               : "=r"(r.w[4]), "=r"(r.w[5]), "=r"(r.w[6]), "=r"(r.w[7]) : "l"(p) : "memory");
+}
+#endif
 
 __device__ __forceinline__ void Mma(float (&d)[4], const unsigned int (&a)[4], const unsigned int (&b)[2]) {
   asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
@@ -184,17 +218,68 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
   return y;
 }
 
+// SPDX-License-Identifier: Apache-2.0
+// A TP4 M6 shared FFN shard is 8 MiB gate/up and 4 MiB down. The
+// request carries no dependencies. The two shared GEMMs still read the
+// canonical weights on their existing stream after the producer event.
+#if RR_SHARED_PREFETCH
+template <unsigned int Bytes>
+__device__ __forceinline__ void WarmProjection(const unsigned char* p, unsigned int cta) {
+#if RR_SHARED_TILE == 128
+  constexpr unsigned int workers = kThreads;
+  const unsigned int worker = threadIdx.x;
+#else
+  // One bulk operation per issuer warp avoids a 32-trip divergent
+  // address loop in Blackwell SASS. Other warps keep their own K slice.
+  constexpr unsigned int workers = kWarps;
+  const unsigned int worker = threadIdx.x / kWarpThreads;
+  if (threadIdx.x % kWarpThreads != 0) return;
+#endif
+  constexpr unsigned int step = RR_SHARED_TILE;
+  static_assert(step >= 128 && step <= 65536 && step % 128 == 0);
+  constexpr unsigned int stride = step * RR_SHARED_STRIDE;
+  constexpr unsigned int n = Bytes / (kCtas * stride);
+  static_assert(n > 0 && n * kCtas * stride == Bytes);
+#pragma unroll
+  for (unsigned int j = 0; j < n; j += workers) {
+    const unsigned int line = j + worker;
+    if (line < n) {
+      const unsigned char* src = p + (line * kCtas + cta) * stride;
+#if RR_SHARED_TILE == 128
+      asm volatile("prefetch.global.L2 [%0];" :: "l"(src) : "memory");
+#else
+      asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(src), "r"(step) : "memory");
+#endif
+    }
+  }
+}
+
+__device__ __forceinline__ void WarmShared(
+    const unsigned char* up, const unsigned char* down, unsigned int cta) {
+#if (RR_SHARED_PREFETCH & 1)
+  WarmProjection<(8u << 20)>(up, cta);
+#endif
+#if (RR_SHARED_PREFETCH & 2)
+  WarmProjection<(4u << 20)>(down, cta);
+#endif
+}
+#endif
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     const unsigned short* __restrict__ x, const unsigned short* __restrict__ w, const float* __restrict__ bias,
     float scale, int* __restrict__ ids_out, float* __restrict__ weights_out, float* __restrict__ logits_out,
-    long long stride_x, unsigned int num_tokens, unsigned long long* __restrict__ prof) {
+    long long stride_x, unsigned int num_tokens, unsigned long long* __restrict__ prof
+#if RR_SHARED_PREFETCH
+    , const unsigned char* __restrict__ shared_up, const unsigned char* __restrict__ shared_down
+#endif
+) {
   extern __shared__ __align__(16) unsigned char smem[];
   __shared__ __align__(8) unsigned long long s_bar;
   unsigned short* const s_x = reinterpret_cast<unsigned short*>(smem + kOffX);
   float* const s_p = reinterpret_cast<float*>(smem + kOffP);
-  float* const s_s = reinterpret_cast<float*>(smem + kOffS);
+  float* const s_s = reinterpret_cast<float*>(smem + kStage);
   float* const s_in = reinterpret_cast<float*>(smem + kOffIn);
 
   const unsigned int warp_id = threadIdx.x / kWarpThreads;
@@ -204,9 +289,103 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   const unsigned int cta = ClusterRank();
   const unsigned int rank = cta & 7;      // SGLang cluster rank: K range [512 rank, 512 rank + 512)
   const unsigned int half = cta >> 3;     // tiles 9 half .. 9 half + 8
+#if RR_GATE_WARP
+// SPDX-License-Identifier: Apache-2.0
+// One warp keeps all four splits of this tile and K rank. Keeping their
+// intermediate values in registers removes the partner exchange and its
+// CTA barrier. Use the SGLang FP32 reduction tree without reassociation.
+  static_assert(kMTiles == 1 && kThreads == 288 && RR_FAST_TOPK && RR_VERIFY);
+  if (threadIdx.x == 0) RR_STAMP(0);
+  const unsigned int tl = warp_id;
+  const unsigned int tile = half * kTilesPerCta + tl;
+  const bool owner = cta < num_tokens;
+  const unsigned int bar = ToShared(&s_bar);
+  const unsigned short* const w_row =
+      w + static_cast<unsigned long long>(tile * kTileN + g) * kK + rank * kSliceK + t * 16;
+  const float bvs = __ldg(bias + threadIdx.x);
+  Words w_reg[8][2];
+#pragma unroll
+  for (unsigned int c = 0; c < 8; ++c) {
+#pragma unroll
+    for (unsigned int hh = 0; hh < 2; ++hh)
+      PreloadWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+  }
+#if RR_SHARED_PREFETCH
+  if (num_tokens == 6 && shared_up != nullptr && shared_down != nullptr) {
+    WarmShared(shared_up, shared_down, cta);
+  }
+#endif
+  if (threadIdx.x == 0) {
+    asm volatile("mbarrier.init.shared.b64 [%0], 1;" :: "r"(bar) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    if (owner) {
+      asm volatile("mbarrier.arrive.expect_tx.shared.b64 _, [%0], %1;"
+                   :: "r"(bar), "r"(kInboxBytes) : "memory");
+    }
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if (threadIdx.x == 0) RR_STAMP(1);
+  // One global read per vector and CTA. Eight rows, each 512 values.
+  constexpr unsigned int kVecs = kTokens * (kSliceK / 8);
+#pragma unroll
+  for (unsigned int v = threadIdx.x; v < kVecs; v += kThreads) {
+    const unsigned int row = v / (kSliceK / 8);
+    const unsigned int col = v % (kSliceK / 8) * 8;
+    const unsigned int m = min(row, num_tokens - 1);
+    const unsigned short* const src = x + static_cast<long long>(m) * stride_x + rank * kSliceK + col;
+    unsigned short* const dst = s_x + row * kXStride + col;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                 :: "r"(ToShared(dst)), "l"(src) : "memory");
+  }
+  asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+  __syncthreads();
+  const unsigned short* const xr = s_x + g * kXStride + t * 16;
+  if (threadIdx.x == 0) RR_STAMP(2);
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  float sums[4] = {};
+#pragma unroll
+  for (unsigned int u = 0; u < 4; ++u) {
+    float part[2][4] = {};
+#pragma unroll
+    for (unsigned int c = 0; c < 2; ++c) {
+      Words xw;
+      LoadWords(xw, xr + (2 * u + c) * kChunkK);
+      MmaChunk(part[c], w_reg[2 * u + c], xw);
+    }
+#pragma unroll
+    for (unsigned int r = 0; r < 4; ++r) {
+      const float split = part[0][r] + part[1][r];
+      sums[r] = u == 0 ? split : sums[r] + split;
+    }
+  }
+  if (threadIdx.x == 0) RR_STAMP(3);
+  const unsigned int inbox = ToShared(s_in) + (rank * kN + half * kHalfN) * 4u;
+  // Each lane writes expert g and g+8 as a pair. The recipient inverts
+  // this permutation within its 16-expert tile before the ordered fold.
+  const unsigned int dst = inbox + (tl * kTileN + 2 * g) * 4u;
+#pragma unroll
+  for (unsigned int token = 0; token < 2; ++token) {
+    const unsigned int n = 2 * t + token;
+    if (n < num_tokens) {
+      asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 "
+                   "[%0], {%1, %2}, [%3];"
+                   :: "r"(Mapa(dst, n)), "f"(sums[token]), "f"(sums[2 + token]),
+                      "r"(Mapa(bar, n)) : "memory");
+    }
+  }
+  if (threadIdx.x == 0) RR_STAMP(4);
+#else
+#if RR_ROUTE_PRELOAD
+  const unsigned int q = warp_id >= kTilesPerCta;
+  const unsigned int tl = warp_id - q * kTilesPerCta;
+  const unsigned int tile = half * kTilesPerCta + tl;
+#else
   const unsigned int tl = warp_id >> 1;   // local tile
   const unsigned int tile = half * kTilesPerCta + tl;
   const unsigned int q = warp_id & 1;     // SGLang warps 2q, 2q + 1 of this rank
+#endif
   const unsigned int chunk0 = rank * (kSliceK / kChunkK) + q * 4;  // 4 chunks: splits 4r+2q, 4r+2q+1
   const bool owner = cta < num_tokens;
   if (threadIdx.x == 0) RR_STAMP(0);
@@ -217,7 +396,11 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 #pragma unroll
   for (unsigned int c = 0; c < 4; ++c) {
 #pragma unroll
+#if RR_ROUTE_PRELOAD
+    for (unsigned int hh = 0; hh < 2; ++hh) PreloadWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+#else
     for (unsigned int hh = 0; hh < 2; ++hh) LoadWords(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+#endif
   }
 #if RR_FAST_TOPK
   const float bvs = warp_id < kPerLane ? __ldg(bias + 32 * warp_id + lane_id) : 0.f;
@@ -238,6 +421,11 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#if RR_ROUTE_PRELOAD
+  // All producer CTAs are resident. Retire cluster initialization before
+  // waiting on X, leaving the shared-memory exchange free of cluster barriers.
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+#endif
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -291,6 +479,11 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
   __syncthreads();
+#if RR_ROUTE_PRELOAD
+  // Producers 0..8 hold all nine tiles and participate in routing.
+  // Partners 9..17 have published their only contribution.
+  if (q != 0) return;
+#endif
   if (q == 0) {
 #pragma unroll
     for (unsigned int i = 0; i < kMTiles; ++i) {
@@ -316,21 +509,28 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
       for (unsigned int r = 0; r < 4; ++r) {
         const unsigned int token = i * 8 + t * 2 + (r & 1);
         const unsigned int row = g + (r >> 1) * 8;
-        s_s[token * kHalfN + tl * kTileN + row] = sums[r];
+        s_s[token * kStageStride + tl * kTileN + row] = sums[r];
       }
 #else
         const unsigned int token = i * 8 + t * 2 + (r & 1);
         const unsigned int row = g + (r >> 1) * 8;
-        s_s[token * kHalfN + tl * kTileN + row] = sum;
+        s_s[token * kStageStride + tl * kTileN + row] = sum;
       }
 #endif
     }
   }
+#if RR_ROUTE_PRELOAD
+  static_assert(kTokens * kVecPerToken == kTilesPerCta * kWarpThreads);
+  asm volatile("bar.sync 2, %0;" :: "n"(kTilesPerCta * kWarpThreads) : "memory");
+#else
   __syncthreads();
+#endif
 
   // push S[rank] of every real token n into CTA n's inbox[rank][144 half + e]
   if (threadIdx.x == 0) RR_STAMP(3);
+#if !RR_ROUTE_PRELOAD
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");  // the owners' mbarriers are initialized
+#endif
   if (threadIdx.x == 0) RR_STAMP(4);
   {
     const unsigned int bar = ToShared(&s_bar);
@@ -339,7 +539,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     for (unsigned int v = threadIdx.x; v < pushes; v += kThreads) {
       const unsigned int n = v / kVecPerToken;
       const unsigned int e4 = v % kVecPerToken * 4;
-      const float4 val = *reinterpret_cast<const float4*>(s_s + n * kHalfN + e4);
+      const float4 val = *reinterpret_cast<const float4*>(s_s + n * kStageStride + e4);
       asm volatile(
           "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1, %2, %3, %4}, [%5];" ::"r"(
               Mapa(inbox + e4 * 4u, n)),
@@ -348,6 +548,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
 
+#endif
   if (threadIdx.x == 0) RR_STAMP(5);
 #if RR_FAST_TOPK
   if (!owner || warp_id >= kPerLane) return;
@@ -367,9 +568,16 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   {
     const unsigned int idx = 32 * warp_id + lane;
     // tiny_mma cluster sum: s_inbox[0] + ... + s_inbox[7], in rank order
+#if RR_GATE_WARP
+    const unsigned int pos = (idx & ~15u) | ((idx & 7u) << 1) | ((idx >> 3) & 1u);
+    float lv = s_in[pos];
+#pragma unroll
+    for (unsigned int r = 1; r < kStockCluster; ++r) lv += s_in[r * kN + pos];
+#else
     float lv = s_in[idx];
 #pragma unroll
     for (unsigned int r = 1; r < kStockCluster; ++r) lv += s_in[r * kN + idx];
+#endif
     if (logits_out != nullptr) logits_out[n * kN + idx] = lv;
     const float sg = RoutingSigmoid(lv);
     s_sc[idx] = sg;
@@ -562,7 +770,13 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 #endif
   float total = mine;
 #pragma unroll
+#if RR_ROUTE_PRELOAD
+  // Exactly eight valid scores. The first two XOR partners of lanes
+  // 0..7 are padding zeros. The sigmoid has no subnormal finite outputs.
+  for (int offset = 4; offset >= 1; offset >>= 1) total = RoutingAdd(total, __shfl_xor_sync(0xFFFFFFFFu, total, offset));
+#else
   for (int offset = 16; offset >= 1; offset >>= 1) total = RoutingAdd(total, __shfl_xor_sync(0xFFFFFFFFu, total, offset));
+#endif
   if (lane < kTopK) {
     ids_out[n * kTopK + lane] = chosen;
     weights_out[n * kTopK + lane] = RoutingWeight(scale, mine, total);

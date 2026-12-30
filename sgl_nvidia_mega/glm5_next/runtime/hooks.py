@@ -187,6 +187,8 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
+_GLM53_DENSE_M6 = os.getenv("SGLANG_OPT_GLM53_DENSE_M6", "0") == "1"
+
 _INSTALLED_TARGETS: set[str] = set()
 _ACTIVE_SLOTS: set[str] = set()
 _INVOCATION_COUNTS: dict[str, int] = {}
@@ -606,6 +608,10 @@ def register_moe_flash_module(mlp: Any) -> None:
 
 def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
     _MHC_LAYER_STATES[id(layer)] = mhc_state
+    if _GLM53_DENSE_M6 and not hasattr(layer.mlp, "experts"):
+        from ..sm103.glm53_dense_act import prepare
+
+        prepare(layer.mlp)
 
 
 def register_kda_router(linear_attn_module: Any, router: Any) -> None:
@@ -721,6 +727,7 @@ def _launch_mega_moe_fp32(
             routing_bias=get_routing_bias(moe_module),
             routed_scaling_factor=float(moe_module.routed_scaling_factor),
             fused_gate=True if fused_done else moe_module.gate,
+            shared_experts=getattr(moe_module, "shared_experts", None),
         )
     if topk_output.format == TopKOutputFormat.BYPASSED:
         logits = (
@@ -1323,7 +1330,18 @@ def _around_glm5_next_decoder_layer_forward(
     is_last = bool(self.ffn_boundary.plan.terminal)
     mlp_alloc = gemm_output_zero_allocator if hasattr(self.mlp, "experts") else None
     with get_forward().scoped(defer_moe_finalize=not is_last):
-        mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
+        mlp_out = None
+        if (
+            _GLM53_DENSE_M6 and num_rows == 6 and not hasattr(self.mlp, "experts")
+            and forward_batch.forward_mode.is_target_verify() and not get_forward().sp_active
+        ):
+            from ..sm103.glm53_dense_act import try_mlp
+
+            mlp_out = try_mlp(self.mlp, x_normed)
+            if mlp_out is not None:
+                _record_invocation("dense_m6")
+        if mlp_out is None:
+            mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
 
     # Every prefetch of this layer retired long ago; join so a graph capture closes cleanly.
     _pf_join()
@@ -2281,11 +2299,14 @@ def _around_stage_boundary_finish(
             did_prune = False
             # H124 (SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT=1): partial + residual rows in one launch (bit-identical copies).
             rs = getattr(forward_batch, "residual_stream", None)
-            part = getattr(hidden_states, "partial", None)
+            # Some TP implementations pass a plain attention output to this
+            # boundary. Use the same paired gather before the deferred sum.
+            plain = isinstance(hidden_states, torch.Tensor)
+            part = hidden_states if plain else getattr(hidden_states, "partial", None)
             if (
                 _H124_ROWSEL
                 and isinstance(part, torch.Tensor)
-                and not isinstance(hidden_states, torch.Tensor)
+                and (not plain or (part.shape == (6, 4096) and sel.shape == (1,)))
                 and sel.numel() < part.shape[0]
                 and rs is not None
                 and isinstance(rs.residual, torch.Tensor)
@@ -2295,7 +2316,7 @@ def _around_stage_boundary_finish(
 
                 got = gather_rows2(part, rs.residual, sel)
                 if got is not None:
-                    hidden_states = dataclasses.replace(hidden_states, partial=got[0])
+                    hidden_states = got[0] if plain else dataclasses.replace(hidden_states, partial=got[0])
                     rs.residual = got[1]
                     _record_invocation("draft_rowselect")
                     return original(self, hidden_states, forward_batch, *args, **kwargs)

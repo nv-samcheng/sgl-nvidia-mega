@@ -740,7 +740,9 @@ class MegaMoeFlashRuntime:
             and f.serves(gate, hidden_states)
         )
 
-    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
+    def launch_router_fused(
+        self, gate, hidden_states, routing_bias, routed_scaling_factor, shared_experts=None
+    ) -> None:
         """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
         self.router_fused(
             hidden_states,
@@ -751,6 +753,7 @@ class MegaMoeFlashRuntime:
             self.wts_buf,
             None,
             torch.cuda.current_stream(hidden_states.device).cuda_stream,
+            shared_experts=shared_experts,
         )
         if _H54_CHECK:
             if getattr(self, "_h54_dev_check", None) is None:
@@ -772,6 +775,7 @@ class MegaMoeFlashRuntime:
         topk_ids: Optional[torch.Tensor] = None,
         topk_weights: Optional[torch.Tensor] = None,
         fused_gate=None,
+        shared_experts=None,
     ) -> torch.Tensor:
         import cuda.bindings.driver as cuda
         from cutlass import Float32, Int32, Int64
@@ -838,13 +842,19 @@ class MegaMoeFlashRuntime:
             # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
             if fused_gate is not True:
                 self.launch_router_fused(
-                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
+                    fused_gate, hidden_states, routing_bias, routed_scaling_factor,
+                    shared_experts=shared_experts if inter == 512 else None,
                 )
             xp = self.xpre and fq and fp
+            early_fc1 = self._early_fc1_serves(inter, m, xp)
             eng = self._get_engine(
                 inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
-                early_fc1=self._early_fc1_serves(inter, m, xp),
+                early_fc1=early_fc1,
             )
+            if early_fc1 and not getattr(self, "_h54_m6_dispatch_logged", False):
+                logger.info("H54 TP4 M6 expert dispatch xdb_q6_pf4_sf (%d clusters, h127=%d)",
+                            self.nclusters, self.early_fc1_h127)
+                self._h54_m6_dispatch_logged = True
             if self.union_stats is not None:
                 self.union_stats.record(self.ids_buf, m)
             if self.union_dump is not None:

@@ -81,6 +81,7 @@ static void cluster_mode_init() {
     if (h106 && (g_cl.flags & 518) == 518 && !(g_cl.flags & 32)) g_cl.flags |= h106 << 10;
     if (env_int("SGLANG_NVIDIA_MEGAKERNEL_TP4_MHC_PIPE", 0) == 1)
         g_cl.flags |= 1 << 14;
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_RELAY", 0) == 1) g_cl.flags |= 1 << 15;
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
