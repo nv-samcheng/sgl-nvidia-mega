@@ -64,6 +64,19 @@ glm_tp4_draft_top1(const uint4* logits, U32* tickets, U64* p0, U64* p1, U64* p2,
                    int rank, float* probability, long long* token, long long* position,
                    long long* draft_column) {
 #endif
+#if DRAFT_ROWS && DRAFT_EXTEND
+  // Each row has an independent sequence of tickets. Mixed batch sizes
+  // can omit a row for any number of replays without reusing a live slot.
+  const int row = blockIdx.y;
+  const int offset = row * (2 * kPackets);
+  logits += row * (kWidth / 8);
+  tickets += row;
+  p0 += offset;
+  p1 += offset;
+  p2 += offset;
+  p3 += offset;
+  partials += row * 4;
+#endif
   __shared__ U32 best[kThreads / 32];
   const int tid = threadIdx.x;
   const int lane = tid % 32;

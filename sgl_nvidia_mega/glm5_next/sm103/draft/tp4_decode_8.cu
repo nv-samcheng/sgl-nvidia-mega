@@ -56,7 +56,27 @@ __device__ __forceinline__ U32 receive(const U64* p, U32 epoch, U64 start) {
 extern "C" __global__ void __launch_bounds__(kThreads)
 glm_tp4_fast_top1(const uint4* logits, U32* tickets, U64* p0, U64* p1, U64* p2, U64* p3,
                    int rank, float* probability, long long* token, long long* position,
-                   long long* draft_column) {
+                   long long* draft_column
+#if DRAFT_ROWS
+                   , int draft_stride
+#endif
+                   ) {
+#if DRAFT_ROWS
+  // Each row has an independent sequence of tickets. Mixed batch sizes
+  // can omit a row for any number of replays without reusing a live slot.
+  const int row = blockIdx.y;
+  const int offset = row * (2 * kPackets);
+  logits += row * (kWidth / 8);
+  tickets += row;
+  p0 += offset;
+  p1 += offset;
+  p2 += offset;
+  p3 += offset;
+  probability += row;
+  token += row;
+  position += row;
+  draft_column += row * draft_stride;
+#endif
   __shared__ U32 best[kThreads / 32];
   const int tid = threadIdx.x;
   const int lane = tid % 32;

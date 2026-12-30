@@ -161,6 +161,15 @@ X_CPS = tuple((4 * q, 128 * q, 0) for q in range(4))
 H_CPS = ((0, 0, 0),)
 
 
+@P.ptx_arith(Uint32)
+def _pair_fp4(a, b):
+    return (
+        "{ .reg .b8 byte; cvt.rn.satfinite.e2m1x2.f32 byte, $2, $1; "
+        "mov.b32 $0, {byte, byte, byte, byte}; }",
+        "=r,f,f", (Float32(a), Float32(b)),
+    )
+
+
 class Nvfp4MoeSmallM_Flash:
     """Persistent SM103 NVFP4 MoE for GLM-5.3-Flash (E=288, H=4096, M <= 32).
 
@@ -192,6 +201,7 @@ class Nvfp4MoeSmallM_Flash:
         depth: int = 0,
         xpre: bool = False,
         h127: int = 0,
+        batch_experts: bool = False,
     ):
         if inter % 64 != 0 or inter <= 0:
             raise ValueError(f"inter must be positive multiple of 64, got {inter}")
@@ -216,10 +226,19 @@ class Nvfp4MoeSmallM_Flash:
         self.fuse_quant = bool(fuse_quant)
         # early: cluster barrier arrive before griddepcontrol.wait (wait deferred to the first
         # DSMEM use) + prefetch.tensormap of the FC1 descriptor before griddepcontrol.wait.
-        self.early = bool(early)
+        self.early = bool(early or batch_experts)
         self.trace_addr = int(trace_addr)
         self.xdump_addr = int(xdump_addr)
-        self.smem_bytes = SMEM_BYTES_FQ if self.fuse_quant else SMEM_BYTES
+        # Six rows can produce at most 48 distinct experts, one tile each.
+        # Shrink both the token and weight tables, preserving 1 KiB alignment
+        # of the following data so a shared-expert CTA can run on this SM.
+        trim = (MAX_TILES - 6 * TOP_K) * 32 if self.early_fc1 else 0
+        self.off_tile_w = OFF_TILE_W - trim
+        self.off_misc = OFF_MISC - 2 * trim
+        self.off_xst = OFF_XST - 2 * trim
+        self.off_xst_sf = OFF_XST_SF - 2 * trim
+        self.off_xst_bar = OFF_XST_BAR - 2 * trim
+        self.smem_bytes = (SMEM_BYTES_FQ if self.fuse_quant else SMEM_BYTES) - 2 * trim
         # opt/moe-pack knobs (default off):
         #   fast_pack: warp-0 tile tables + named-barrier publish + early producer (rows <= 8).
         #   bal:       ring depth of "light" clusters (fewer units than the busiest cluster): 2 | 3,
@@ -244,9 +263,16 @@ class Nvfp4MoeSmallM_Flash:
         if int(h127) & ~(8 | 32):
             raise ValueError(f"h127 bits must be a subset of 8|32, got {h127}")
         self.h127 = int(h127)
+        if batch_experts and (
+            self.inter != 512 or self.q_acc != 2 or self.h127 != 40
+            or self.fused_route or self.fuse_quant or fast_pack or depth != 3
+            or early or self.early_fc1 or bal or self.pre != 2
+        ):
+            raise ValueError("TP4 batch specialization requires prequantized q_acc=2 and depth 3")
         if bal not in (0, 1, 2, 3):
             raise ValueError(f"bal must be 0, 1 (auto), 2 or 3, got {bal}")
         self.fast_pack = bool(fast_pack)
+        self.batch = bool(batch_experts)
         self.bal = int(bal)
         if depth not in (0, 2, 3):
             raise ValueError(f"depth must be 0, 2 or 3, got {depth}")
@@ -321,8 +347,8 @@ class Nvfp4MoeSmallM_Flash:
                 q = [P.mul_f32(f[i], osc) for i in range(16)]
                 w0 = P.e2m1x8(*q[0:8])
                 w1 = P.e2m1x8(*q[8:16])
-                P.st_shared_v2(base + OFF_XST + r * (K_CTA // 2) + j * 8, w0, w1)
-                P.st_shared_b8(base + OFF_XST_SF + r * (K_CTA // 16) + j, sf)
+                P.st_shared_v2(base + self.off_xst + r * (K_CTA // 2) + j * 8, w0, w1)
+                P.st_shared_b8(base + self.off_xst_sf + r * (K_CTA // 16) + j, sf)
                 if cutlass.const_expr(self.xdump_addr != 0):
                     dst = Int64(self.xdump_addr) + Int64(r * FC1_BYTES + crank * (K_CTA // 2) + j * 8)
                     P.st_global_v2_u32(dst, w0, w1)
@@ -333,7 +359,7 @@ class Nvfp4MoeSmallM_Flash:
                     )
         cute.arch.sync_warp()
         if lane == 0:
-            P.mbarrier_arrive(base + OFF_XST_BAR)
+            P.mbarrier_arrive(base + self.off_xst_bar)
         if cutlass.const_expr(self.trace_addr != 0):
             if et == 0:
                 self.tr(17)
@@ -459,7 +485,7 @@ class Nvfp4MoeSmallM_Flash:
             if t < MAX_TILES:
                 P.st_shared_u32(base + OFF_TILE_E + t * 4, Uint32(tid))
                 tok_base = base + OFF_TILE_TOK + t * 32
-                w_base = base + OFF_TILE_W + t * 32
+                w_base = base + self.off_tile_w + t * 32
                 for k in cutlass.range_constexpr(8):
                     idx = ti * 8 + k
                     if idx < cnt:
@@ -470,6 +496,96 @@ class Nvfp4MoeSmallM_Flash:
                     else:
                         P.st_shared_u32(tok_base + k * 4, Uint32(0xFFFFFFFF))
                         P.st_shared_f32(w_base + k * 4, Float32(0.0))
+        cute.arch.sync_threads()
+
+    @cute.jit
+    def pack_scatter(self, ids, topw, rows, base, misc, cl, nclusters, tid, warp, lane, tmap_ptr, sf13, crank):
+        """One thread per pick and per expert. Preserve expert and row order.
+
+        Each bit in a 32-bit expert mask represents a selected row. For each
+        valid (row, expert) the popcount below its bit is its ordinal, even
+        when the expert spans multiple 8-row tiles. Only emit live slots.
+        """
+        active = Int32(tid < rows * TOP_K)
+        expert = P.ld_cg_s32_pred(ids + Int64(tid) * 4, active)
+        weight = P.ld_cg_f32_pred(topw + Int64(tid) * 4, active)
+        valid = Uint32(expert) < Uint32(NUM_EXPERTS)
+        bit = Uint32(1) << Uint32((tid >> 3) & 31)
+        P.st_shared_u32(base + 2 * BIG + PACK_MASK + tid * 4, Uint32(0))
+        # 256 tiles x 8 slots. Unused weight entries are never read.
+        if tid < MAX_TILES:
+            neg = (Uint32(0xFFFFFFFF),) * 4
+            P.st_shared_v4(base + OFF_TILE_TOK + tid * 32, neg)
+            P.st_shared_v4(base + OFF_TILE_TOK + tid * 32 + 16, neg)
+        cute.arch.sync_threads()
+        if valid:
+            P.atom_or_shared(base + 2 * BIG + PACK_MASK + expert * 4, bit)
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.trace_addr != 0):
+            if tid == 0:
+                self.tr(19)
+
+        # nt is in [0,4]. Encode its prefix as the sum of four ballots
+        # so all lanes compute their exclusive prefix without a scan.
+        mask = P.ld_shared_u32(base + 2 * BIG + PACK_MASK + tid * 4)
+        cnt = P.popc(mask)
+        lt = (Uint32(1) << Uint32(lane)) - Uint32(1)
+        intra = Int32(0)
+        total = Int32(0)
+        for j in cutlass.range_constexpr(4):
+            group = Uint32(cute.arch.vote_ballot_sync(cnt > 8 * j))
+            intra = intra + P.popc(group & lt)
+            total = total + P.popc(group)
+        if lane == 0:
+            P.st_shared_u32(base + 2 * BIG + PACK_WSUM + warp * 4, Uint32(total))
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.trace_addr != 0):
+            if tid == 0:
+                self.tr(20)
+
+        # First nine lanes read one warp sum each. A single integer
+        # reduction supplies the base of this warp to all of its lanes.
+        span = Int32(0)
+        if lane < warp:
+            span = P.ld_shared_s32(base + 2 * BIG + PACK_WSUM + lane * 4)
+        start = cute.arch.warp_redux_sync(span, "add")
+        tile_begin = start + intra
+        P.st_shared_u32(base + 2 * BIG + PACK_W + tid * 4, Uint32(tile_begin))
+        # Only the lane owning the first assigned tile issues both TMA
+        # transactions. With no tile this cluster issues nothing and all
+        # consumer loops skip the unit. Slots 0:2 are separate from scratch.
+        first = cl // self.q_groups
+        if (tile_begin <= first) & (first < tile_begin + ((cnt + 7) >> 3)):
+            quarter = (cl % self.q_groups) * self.q_acc
+            policy = P.l2_policy("evict_first")
+            for c in cutlass.range_constexpr(FC1_CHUNKS):
+                bar = misc + B_FULL + c * 8
+                P.mbarrier_arrive_expect_tx(bar, BIG)
+                self.fc1_chunk(
+                    tmap_ptr, sf13, base + OFF_RING + c * BIG,
+                    tid, quarter, crank, c, bar, policy,
+                )
+            if cutlass.const_expr(self.trace_addr != 0):
+                self.tr(5)
+        if tid == NUM_EXPERTS - 32:
+            ntiles = start + total
+            nb = (ntiles * self.q_groups - cl + nclusters - 1) // nclusters
+            P.st_shared_u32(misc + M_NTILES, Uint32(ntiles))
+            P.st_shared_u32(misc + M_NBLOCKS, Uint32(nb))
+            P.st_shared_u32(misc + M_NUNITS, Uint32(nb * self.q_acc))
+        cute.arch.sync_threads()
+        if cutlass.const_expr(self.trace_addr != 0):
+            if tid == 0:
+                self.tr(21)
+        if valid:
+            m = P.ld_shared_u32(base + 2 * BIG + PACK_MASK + expert * 4)
+            t = P.ld_shared_s32(base + 2 * BIG + PACK_W + expert * 4)
+            slot = P.popc(m & (bit - Uint32(1)))
+            pos = t * 8 + slot
+            if (slot & 7) == 0:
+                P.st_shared_u32(base + OFF_TILE_E + (pos >> 3) * 4, Uint32(expert))
+            P.st_shared_u32(base + OFF_TILE_TOK + pos * 4, Uint32(tid >> 3))
+            P.st_shared_f32(base + self.off_tile_w + pos * 4, weight)
         cute.arch.sync_threads()
 
     @cute.jit
@@ -498,7 +614,7 @@ class Nvfp4MoeSmallM_Flash:
         for i in cutlass.range_constexpr((FP_MAX_TILES * 8 * 4) // (16 * 32)):
             off = (lane + 32 * i) * 16
             P.st_shared_v4(base + OFF_TILE_TOK + off, neg4)
-            P.st_shared_v4(base + OFF_TILE_W + off, zero4)
+            P.st_shared_v4(base + self.off_tile_w + off, zero4)
         cute.arch.sync_warp()
         if Uint32(ea) < Uint32(NUM_EXPERTS):
             P.atom_or_shared(em + (ea >> 5) * 4, Uint32(1) << Uint32(ea & 31))
@@ -531,7 +647,7 @@ class Nvfp4MoeSmallM_Flash:
                 slot = P.popc(rmask & ((Uint32(1) << Uint32(r)) - Uint32(1)))
                 P.st_shared_u32(base + OFF_TILE_E + t * 4, Uint32(e))
                 P.st_shared_u32(base + OFF_TILE_TOK + (t * 8 + slot) * 4, Uint32(r))
-                P.st_shared_f32(base + OFF_TILE_W + (t * 8 + slot) * 4, w)
+                P.st_shared_f32(base + self.off_tile_w + (t * 8 + slot) * 4, w)
         if lane == 0:
             total_b = ntiles * self.q_groups
             nblocks = Int32(0)
@@ -561,7 +677,7 @@ class Nvfp4MoeSmallM_Flash:
         for i in cutlass.range_constexpr(3):  # 48 tiles x 8 slots x 4 bytes
             off = (lane + 32 * i) * 16
             P.st_shared_v4(base + OFF_TILE_TOK + off, neg4)
-            P.st_shared_v4(base + OFF_TILE_W + off, zero4)
+            P.st_shared_v4(base + self.off_tile_w + off, zero4)
 
         lo = ea
         hi = eb
@@ -593,12 +709,12 @@ class Nvfp4MoeSmallM_Flash:
         if sa == 0:
             P.st_shared_u32(base + OFF_TILE_E + ta * 4, Uint32(ea))
         P.st_shared_u32(base + OFF_TILE_TOK + (ta * 8 + sa) * 4, Uint32(lane >> 3))
-        P.st_shared_f32(base + OFF_TILE_W + (ta * 8 + sa) * 4, wa)
+        P.st_shared_f32(base + self.off_tile_w + (ta * 8 + sa) * 4, wa)
         if lane < 16:
             if sb == 0:
                 P.st_shared_u32(base + OFF_TILE_E + tb * 4, Uint32(eb))
             P.st_shared_u32(base + OFF_TILE_TOK + (tb * 8 + sb) * 4, Uint32((lane + 32) >> 3))
-            P.st_shared_f32(base + OFF_TILE_W + (tb * 8 + sb) * 4, wb)
+            P.st_shared_f32(base + self.off_tile_w + (tb * 8 + sb) * 4, wb)
         if lane == 0:
             ntiles = na + P.popc(lb)
             nblocks = (ntiles * self.q_groups - cl + nclusters - 1) // nclusters
@@ -665,33 +781,49 @@ class Nvfp4MoeSmallM_Flash:
                 a = P.abs_f32(h)
             am.append(a)
         for n in cutlass.range_constexpr(width):
-            for off in (16, 4, 2, 1):
-                am[n] = P.max_f32(am[n], cute.arch.shuffle_sync_bfly(am[n], off))
+            if cutlass.const_expr(self.batch):
+                # The complementary 16 lanes were explicitly zeroed above.
+                am[n] = cute.arch.warp_redux_sync(am[n], "fmax")
+            else:
+                for off in (16, 4, 2, 1):
+                    am[n] = P.max_f32(am[n], cute.arch.shuffle_sync_bfly(am[n], off))
         hq = []
         sfb = []
         for n in cutlass.range_constexpr(width):
             osc, sf = P.nvfp4_block_scale(am[n], gs2)
             hq.append(P.mul_f32(hv[n], osc))
             sfb.append(sf)
-        wbase = (lane >> 2) & 1
-        words = []
-        for n in cutlass.range_constexpr(width):
-            q = [
-                cute.arch.shuffle_sync(hq[n], 8 + 4 * wbase + (kk >> 1) + 16 * (kk & 1))
-                for kk in range(8)
-            ]
-            words.append(P.e2m1x8(*q))
-        for n in cutlass.range_constexpr(width):
-            r = r0 + n
-            if (lane == 8) | (lane == 12):
-                off = Int32(0)
-                if lane == 12:
-                    off = Int32(4)
-                P.st_shared_u32(
-                    hbuf + (qd >> 1) * 128 + r * 16 + (qd & 1) * 8 + off, words[n]
-                )
-            if lane == 8:
-                P.st_shared_b8(hbuf + 256 + r * 16 + qd, sfb[n])
+        if cutlass.const_expr(self.batch):
+            # Lanes 8..15 and 24..31 hold the low and high nibbles.
+            # Convert a pair per thread instead of gathering eight values.
+            for n in cutlass.range_constexpr(width):
+                r = r0 + n
+                packed = _pair_fp4(hq[n], cute.arch.shuffle_sync_bfly(hq[n], 16))
+                if (lane >= 8) & (lane < 16):
+                    off = (qd >> 1) * 128 + r * 16 + (qd & 1) * 8
+                    P.st_shared_b8(hbuf + off + (lane & 7), packed)
+                if lane == 8:
+                    P.st_shared_b8(hbuf + 256 + r * 16 + qd, sfb[n])
+        else:
+            wbase = (lane >> 2) & 1
+            words = []
+            for n in cutlass.range_constexpr(width):
+                q = [
+                    cute.arch.shuffle_sync(hq[n], 8 + 4 * wbase + (kk >> 1) + 16 * (kk & 1))
+                    for kk in range(8)
+                ]
+                words.append(P.e2m1x8(*q))
+            for n in cutlass.range_constexpr(width):
+                r = r0 + n
+                if (lane == 8) | (lane == 12):
+                    off = Int32(0)
+                    if lane == 12:
+                        off = Int32(4)
+                    P.st_shared_u32(
+                        hbuf + (qd >> 1) * 128 + r * 16 + (qd & 1) * 8 + off, words[n]
+                    )
+                if lane == 8:
+                    P.st_shared_b8(hbuf + 256 + r * 16 + qd, sfb[n])
 
     # ------------------------------------------------------------ warp 0: TMA producer
     @cute.jit
@@ -729,7 +861,7 @@ class Nvfp4MoeSmallM_Flash:
             e0 = P.ld_shared_s32(base + OFF_TILE_E + t0 * 4)
             npre = 2 if cutlass.const_expr(self.pre == 2) else 1
             for c in cutlass.range_constexpr(npre):
-                if cutlass.const_expr(not self.early_fc1):
+                if cutlass.const_expr(not (self.early_fc1 or self.batch)):
                     P.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * c, BIG)
                     self.fc1_chunk(
                         tmap_ptr,
@@ -744,7 +876,7 @@ class Nvfp4MoeSmallM_Flash:
                     )
             pre0 = Int32(npre)
             it = Int32(npre)
-            if cutlass.const_expr(self.trace_addr != 0 and not self.early_fc1):
+            if cutlass.const_expr(self.trace_addr != 0 and not (self.early_fc1 or self.batch)):
                 self.tr(5)
 
             for k in cutlass.range(nunits + LOOKAHEAD, unroll=1):
@@ -1050,7 +1182,7 @@ class Nvfp4MoeSmallM_Flash:
         zero4 = (Uint32(0), Uint32(0), Uint32(0), Uint32(0))
         if cutlass.const_expr(self.fuse_quant):
             if nblocks > 0:
-                P.mbarrier_wait_parity(base + OFF_XST_BAR, 0)
+                P.mbarrier_wait_parity(base + self.off_xst_bar, 0)
 
         for blk in cutlass.range(nblocks, unroll=1):
             xb = blk & 1
@@ -1063,8 +1195,8 @@ class Nvfp4MoeSmallM_Flash:
 
             if cutlass.const_expr(self.fuse_quant):
                 if tok >= 0:
-                    srow = base + OFF_XST + tok * (K_CTA // 2)
-                    ssf = base + OFF_XST_SF + tok * (K_CTA // 16)
+                    srow = base + self.off_xst + tok * (K_CTA // 2)
+                    ssf = base + self.off_xst_sf + tok * (K_CTA // 16)
                     for j in cutlass.range_constexpr(8):
                         k2 = g4 + 4 * j
                         P.st_shared_v4(x_dst + k2 * 128 + n * 16, P.ld_shared_v4_u32(srow + k2 * 16))
@@ -1079,6 +1211,12 @@ class Nvfp4MoeSmallM_Flash:
                         k4 = g4 + 4 * j
                         P.st_shared_u32(xsf_dst + k4 * 128 + n * 16, Uint32(0))
             else:
+                # Empty slots never contribute to an output. Reuse token
+                # zero's input and scales in those independent MMA columns
+                # so the gather warp can issue one uniform vector load path.
+                if cutlass.const_expr(self.batch):
+                    if tok < 0:
+                        tok = Int32(0)
                 if tok >= 0:
                     fp4_row = x_fp4 + Int64(tok) * FC1_BYTES + Int64(crank) * (K_CTA // 2)
                     sf_row = x_sf + Int64(tok) * FC1_SF + Int64(crank) * (K_CTA // 16)
@@ -1175,7 +1313,8 @@ class Nvfp4MoeSmallM_Flash:
                 acc[2] = P.add_f32(acc[2], p2)
                 acc[3] = P.add_f32(acc[3], p3)
         cute.arch.sync_warp()
-        cute.arch.barrier(barrier_id=3 + qd, number_of_threads=32)
+        if cutlass.const_expr(not self.early_fc1):
+            cute.arch.barrier(barrier_id=3 + qd, number_of_threads=32)
         if (lane == 0) & (e + RECV_BUFS < nex):
             P.mbarrier_arrive(misc + B_CONSUMED + 8 * p)
         self.routed_h(acc, g1, gs2, r0, hbuf, qd, lane, width)
@@ -1321,7 +1460,8 @@ class Nvfp4MoeSmallM_Flash:
                 ex = ex + ng
                 P.fence_proxy_async_shared_cta()
                 cute.arch.sync_warp()
-                cute.arch.barrier(barrier_id=3 + qd, number_of_threads=32)
+                if cutlass.const_expr(not self.early_fc1):
+                    cute.arch.barrier(barrier_id=3 + qd, number_of_threads=32)
                 if lane == 0:
                     P.mbarrier_arrive(misc + B_HREADY + 8 * (k % H_BUFS))
                 if cutlass.const_expr(self.trace_addr != 0):
@@ -1364,7 +1504,7 @@ class Nvfp4MoeSmallM_Flash:
                             idx = ti * 8 + 4 * gi + n
                             tok = P.ld_shared_s32(base + OFF_TILE_TOK + idx * 4)
                             if tok >= 0:
-                                w = P.ld_shared_f32(base + OFF_TILE_W + idx * 4)
+                                w = P.ld_shared_f32(base + self.off_tile_w + idx * 4)
                                 s = P.mul_f32(w, g2)
                                 q = (
                                     out_fp32
@@ -1466,7 +1606,7 @@ class Nvfp4MoeSmallM_Flash:
 
         sm = SmemAllocator().allocate_tensor(Uint8, cute.make_layout(self.smem_bytes), 1024)
         base = Int32(sm.iterator.toint())
-        misc = base + OFF_MISC
+        misc = base + self.off_misc
 
         # Init barriers, TMEM, zero XSF & H BEFORE pdl_wait -> overlaps with routing!
         if tid == 0:
@@ -1492,7 +1632,7 @@ class Nvfp4MoeSmallM_Flash:
                 P.mbarrier_init(misc + B_CONSUMED + 8 * s, 4)
                 P.mbarrier_init(misc + B_PFREE + 8 * s, CLUSTER - 1)
             if cutlass.const_expr(self.fuse_quant):
-                P.mbarrier_init(base + OFF_XST_BAR, 4)
+                P.mbarrier_init(base + self.off_xst_bar, 4)
             P.fence_mbarrier_init_release_cluster()
         if warp == 1:
             P.tmem_alloc(misc + M_TMEM, 512)
@@ -1604,7 +1744,13 @@ class Nvfp4MoeSmallM_Flash:
         else:
             if cutlass.const_expr(self.fused_route):
                 self.route_in_smem(ids, topw, rscale, rows, base, warp, lane)
-            self.pack_in_smem(ids, topw, rows, base, misc, cl, nclusters, tid, warp, lane)
+            if cutlass.const_expr(self.batch):
+                self.pack_scatter(
+                    ids, topw, rows, base, misc, cl, nclusters, tid, warp, lane,
+                    tmap.get_ptr().toint(), sf13, crank,
+                )
+            else:
+                self.pack_in_smem(ids, topw, rows, base, misc, cl, nclusters, tid, warp, lane)
             if cutlass.const_expr(self.trace_addr != 0):
                 if tid == 0:
                     self.tr(3)

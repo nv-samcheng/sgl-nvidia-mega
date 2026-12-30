@@ -431,6 +431,18 @@ class MegaMoeFlashRuntime:
             and torch.cuda.get_device_capability(device) == (10, 3)
         )
         self.early_fc1_h127 = 40 if skip not in os.environ or _env_flag(skip) else 8
+        # At 32 or more clusters, 256 tiles * four groups per tile
+        # need at most 32 groups or 64 units per cluster.
+        self.batch_experts = (
+            _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_TP4_BATCH")
+            and self.depth == 3
+            and not self.early
+            and not self.bal
+            and 32 <= self.nclusters <= 64
+            and scales not in os.environ
+            and skip not in os.environ
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        )
         # Static FP32 atomic accumulation buffer (ALWAYS zeroed in-place by consumer!)
         self.out_fp32 = torch.zeros((32, HIDDEN), dtype=torch.float32, device=device)
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
@@ -449,6 +461,24 @@ class MegaMoeFlashRuntime:
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
+        self._quant_route = None
+        self._gate_quant_12 = None
+        if (
+            _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM_NEXT_QUANT_ROUTE")
+            and self.max_m > MOE_FQ_MAX_M
+            and not _env_flag("FLASHINFER_NVFP4_4OVER6")
+            and not _env_flag("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
+            and self.union_stats is None
+            and self.union_dump is None
+            and torch.cuda.get_device_capability(device) == (10, 3)
+        ):
+            from .quant_route import QuantRoute
+
+            # Like ids_buf/wts_buf these are reused on the routed stream.
+            self._quant_route = QuantRoute.build(device)
+            self._x_fp4 = torch.empty((MAX_ROWS, HIDDEN // 2), dtype=torch.uint8, device=device)
+            self._x_sf = torch.empty((MAX_ROWS, HIDDEN // 16), dtype=torch.uint8, device=device)
+            logger.info("SM103 NVFP4 quantization and top-8 routing ready for 9..%d rows", self.max_m)
 
     def _get_route(self, logits_bf16: bool, bias_bf16: bool, trigger_after_wait: bool = False):
         key = (bool(logits_bf16), bool(bias_bf16), bool(trigger_after_wait))
@@ -529,6 +559,12 @@ class MegaMoeFlashRuntime:
         if fused_route:
             fast_pack = False
         xpre = bool(xpre) and bool(fuse_quant) and bool(fast_pack) and not fused_route
+        # Only the prequantized TP4 q_acc=2 key changes. This condition
+        # is identical during precompile and graph capture.
+        batch = (
+            self.batch_experts and inter == 512 and q_acc == 2
+            and not (early or early_fc1 or fast_pack or fuse_quant or fused_route)
+        )
         key = (
             int(inter),
             int(q_acc),
@@ -542,7 +578,7 @@ class MegaMoeFlashRuntime:
             int(self.bal),
             int(self.depth),
             bool(xpre),
-            self.early_fc1_h127 if early_fc1 else int(self.h127),
+            self.early_fc1_h127 if early_fc1 else (40 if batch else int(self.h127)),
             bool(early_fc1),
         )
         fn = self._engine_cache.get(key)
@@ -575,6 +611,7 @@ class MegaMoeFlashRuntime:
                     depth=key[10],
                     xpre=key[11],
                     h127=key[12],
+                    batch_experts=batch,
                     trace_addr=(
                         self.union_dump.tbuf.data_ptr()
                         if (self.union_dump is not None and self.union_dump.trace)
@@ -707,6 +744,26 @@ class MegaMoeFlashRuntime:
             self.router_fused = None
             return
         self.router_fused = fused
+        if (
+            os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_QUANT_12", "").strip() == "1"
+            and fused.verify
+            and self._quant_route is not None
+            and self.max_m >= 12 > max(MOE_FQ_MAX_M, self.fused_route_max_m)
+            and self.union_stats is None
+            and self.union_dump is None
+            and not _H54_CHECK
+            and not self.router_fused_fork_after
+        ):
+            try:
+                from .gate_quant_12 import GateQuant12
+
+                gate12 = GateQuant12(self.device)
+                gate12.verify(self, w, b, ROUTED_SCALE)
+            except Exception as exc:
+                logger.warning("GateQuant12 declined: %r", exc)
+            else:
+                self._gate_quant_12 = gate12
+                logger.info("GateQuant12 enabled on SM103, bitwise check PASS")
         if _H54_CHECK:
             from .router_route import DeviceCheck
 
@@ -737,7 +794,14 @@ class MegaMoeFlashRuntime:
             and routing_bias.numel() == 288
             and w.data_ptr() % 16 == 0
             and routing_bias.device == w.device == hidden_states.device == self.out_fp32.device
-            and f.serves(gate, hidden_states)
+            and (
+                f.serves(gate, hidden_states)
+                or (
+                    self._gate_quant_12 is not None
+                    and routing_bias.shape == (288,)
+                    and self._gate_quant_12.serves(gate, hidden_states)
+                )
+            )
         )
 
     def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
@@ -797,7 +861,54 @@ class MegaMoeFlashRuntime:
             and m <= MOE_FQ_MAX_M
             and hidden_states.dtype == torch.bfloat16
         )
-        if fq:
+        # H54 selected this branch before the layer metadata was available.
+        # Hand unsupported layer layouts back to the regular tiny GEMM path.
+        gate12 = None
+        if self._gate_quant_12 is not None and m == 12 and fused_gate is not None and fused_gate is not True:
+            gs = layer.w13_input_scale_quant
+            if (
+                inter == 512
+                and gs.dtype == torch.float32
+                and gs.is_contiguous()
+                and gs.device == hidden_states.device
+                and gs.numel() == 1
+                and topk_ids is None and topk_weights is None
+                and self.router_fused_serves(fused_gate, hidden_states, routing_bias)
+            ):
+                gate12 = self._gate_quant_12
+            else:
+                router_logits = fused_gate(hidden_states)
+                fused_gate = None
+        # The H54/engine quantizers retain the small rows. Only fuse the
+        # two standalone launches when both are actually needed.
+        routed = (
+            self._quant_route is not None
+            and inter == 512
+            and max(self.fused_route_max_m, MOE_FQ_MAX_M) < m <= self.max_m
+            and fused_gate is None
+            and hidden_states.device == self.out_fp32.device
+            and self._quant_route.handback_reason(
+                hidden_states, layer.w13_input_scale_quant, router_logits,
+                routing_bias, topk_ids, topk_weights,
+            ) is None
+        )
+        if gate12 is not None:
+            gate12.run(
+                hidden_states, fused_gate.weight, routing_bias, routed_scaling_factor,
+                gs, self._x_fp4, self._x_sf, self.ids_buf, self.wts_buf,
+            )
+            routed = True
+            x_ptr = Int64(self._x_fp4.data_ptr())
+            xs_ptr = Int64(self._x_sf.data_ptr())
+        elif routed:
+            self._quant_route.run(
+                hidden_states, layer.w13_input_scale_quant, router_logits,
+                routing_bias, routed_scaling_factor, self._x_fp4, self._x_sf,
+                self.ids_buf, self.wts_buf,
+            )
+            x_ptr = Int64(self._x_fp4.data_ptr())
+            xs_ptr = Int64(self._x_sf.data_ptr())
+        elif fq:
             # The engine quantizes in-kernel with FlashInfer fp4_quantize's exact math
             # (sf_vec 16, E4M3 scales, linear layout, global scale = input_scale_quant[0]).
             x_bf16 = hidden_states.contiguous()
@@ -819,7 +930,11 @@ class MegaMoeFlashRuntime:
         out_slice = self.out_fp32[:m]
         fp = self.fast_pack and m <= MOE_FP_MAX_M
 
-        if topk_ids is not None and topk_weights is not None:
+        if routed:
+            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False)
+            id_ptr = Int64(self.ids_buf.data_ptr())
+            wt_ptr = Int64(self.wts_buf.data_ptr())
+        elif topk_ids is not None and topk_weights is not None:
             ids_arg = topk_ids.to(torch.int32).contiguous()
             wts_arg = topk_weights.to(torch.float32)
             if routed_scaling_factor != 1.0:

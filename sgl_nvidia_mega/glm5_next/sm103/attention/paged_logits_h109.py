@@ -159,7 +159,8 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
     batch, rows = q.shape[0], q.shape[1]
     page = k_cache.shape[1]
     if not (
-        batch == 1 and q.dim() == 4 and q.shape[2:] == (HEADS, HEAD_DIM) and q.is_contiguous()
+        not any(flag.startswith("-DSGL_GLM_VERIFY_BATCH") for flag in extra)
+        and batch == 1 and q.dim() == 4 and q.shape[2:] == (HEADS, HEAD_DIM) and q.is_contiguous()
         and q.element_size() == 1
         and weights.dtype == torch.float32 and weights.shape == (rows, HEADS) and weights.stride(1) == 1
         and context_lens.shape == (1, rows) and context_lens.dtype == torch.int32 and context_lens.is_contiguous()
@@ -190,6 +191,52 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
             ctypes.c_void_p(sched_buffer(device).data_ptr()),
             ctypes.c_uint32((1 if prewait else 0) | (2 if trigger else 0) | (0 if dynamic else 4)),
             ctypes.c_void_p(stamps.data_ptr() if stamps is not None else 0),
+            q_map, kv_map, sf_kv_map, w_map,
+        ],
+        torch.cuda.current_stream(device).cuda_stream,
+    )
+    return logits[:, :max_context_len]
+
+
+def paged_logits_batch(q, k_cache, weights, context_lens, block_table, max_context_len, extra):
+    """Six consecutive query rows share the request's first repeated page map."""
+    if extra not in (
+        ("-DSGL_GLM_VERIFY_STRIPED=1", "-DSGL_GLM_VERIFY_BATCH=1"),
+        ("-DSGL_GLM_VERIFY_STRIPED=1", "-DSGL_GLM_VERIFY_BATCH=2"),
+    ) or q.ndim != 4:
+        raise ValueError("batched H109 needs a four-dimensional input and a static batch schedule")
+    batch, rows = q.shape[:2]
+    if not (
+        1 <= batch <= 5 and rows == 6 and q.shape[2:] == (HEADS, HEAD_DIM)
+        and q.dtype == torch.float8_e4m3fn and q.is_contiguous()
+        and k_cache.ndim == 4 and k_cache.shape[1:] == (64, 1, HEAD_DIM + 4)
+        and k_cache.dtype in (torch.uint8, torch.float8_e4m3fn) and k_cache.is_contiguous()
+        and weights.shape == (batch * rows, HEADS) and weights.dtype == torch.float32 and weights.is_contiguous()
+        and context_lens.shape == (batch * rows,) and context_lens.dtype == torch.int32 and context_lens.is_contiguous()
+        and block_table.ndim == 2 and block_table.shape[0] >= batch * rows and block_table.is_contiguous()
+        and block_table.dtype == torch.int32 and block_table.shape[1] * 64 == max_context_len
+        and 0 < max_context_len <= 262144 + 512
+        and q.is_cuda and q.device == weights.device == block_table.device == context_lens.device == k_cache.device
+    ):
+        raise ValueError("unsupported batched H109 inputs")
+    device = q.device
+    kernel = load_kernel(device.index, rows, 64, extra, b1=True)
+    aligned = -(-max_context_len // 512) * 512
+    logits = torch.empty((batch * rows, aligned), dtype=torch.float32, device=device)
+    kv_map, sf_kv_map = _kv_maps(k_cache.view(torch.uint8))
+    q_map, w_map = _q_maps(q, weights, rows)
+    grid = torch.cuda.get_device_properties(device).multi_processor_count
+    launch(
+        kernel, (grid, 1, 1),
+        [
+            ctypes.c_uint32(aligned),
+            ctypes.c_uint32(block_table.shape[1]),
+            ctypes.c_void_p(context_lens.data_ptr()),
+            ctypes.c_void_p(logits.data_ptr()),
+            ctypes.c_void_p(block_table.data_ptr()),
+            ctypes.c_void_p(sched_buffer(device).data_ptr()),
+            ctypes.c_uint32((batch << 8) | 6),  # PDL trigger, static stripes, no speculative reads
+            ctypes.c_void_p(0),
             q_map, kv_map, sf_kv_map, w_map,
         ],
         torch.cuda.current_stream(device).cuda_stream,
