@@ -74,6 +74,8 @@ def _smem_bytes(mtiles: int) -> int:
 def load_router_route(
     device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True, verify: bool = False
 ):
+    if not fast_topk:
+        raise ValueError("The GLM-5.3 fused router requires fast_topk=True")
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
