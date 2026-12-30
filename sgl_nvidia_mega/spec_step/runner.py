@@ -997,11 +997,6 @@ class EagleStepCudaGraphRunner:
                 )
                 or "no other outcome",
             )
-            if os.environ.get("SGLANG_OPT_DSA_STAGE_METADATA_KERNEL_CHECK", "") == "1":
-                # H53 CHECK counters (one small D2H per stage, every stats interval; diagnostic mode only)
-                from sglang.srt.speculative import h53_glue
-
-                h53_glue.check_report(force=True)
 
     def _try_replay(self, batch, on_publish, grammar_barrier, pp_proxy_tensors):
         self._num_steps_seen += 1
