@@ -75,7 +75,14 @@ def _smem_bytes(mtiles: int) -> int:
 
 @cache
 def load_router_route(
-    device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True, verify: bool = False
+    device_index: int,
+    mtiles: int,
+    prof: bool = False,
+    fast_topk: bool = True,
+    verify: bool = False,
+    preload: bool = False,
+    gate_warp: bool = False,
+    shared_prefetch: bool = False,
 ):
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
@@ -86,13 +93,25 @@ def load_router_route(
             if mtiles != 1 or not fast_topk or (major, minor) != (10, 3):
                 raise ValueError("H54 verify specialization requires SM103, fast_topk and one token tile")
             options += ("-DRR_VERIFY=1",)
+        if preload:
+            if not verify:
+                raise ValueError("H54 preloading requires the SM103 verification router")
+            options += ("-DRR_ROUTE_PRELOAD=1",)
+        if gate_warp:
+            if not preload:
+                raise ValueError("Gate warp schedule requires the SM103 preloaded verification path")
+            options += ("-DRR_GATE_WARP=1",)
+        if shared_prefetch:
+            if not gate_warp:
+                raise ValueError("Shared prefetch requires the nine-warp H54 verification path")
+            options += ("-DRR_SHARED_ENABLE=1",)
         cubin = _compile_source(
             SOURCE.read_text(),
             f"glm5_router_route_m{mtiles}{'_verify' if verify else ''}{'_prof' if prof else ''}{'' if fast_topk else '_slowtopk'}",
             f"sm_{major}{minor}a",
             options,
         )
-        kernel = _load(cubin, SYMBOL, (THREADS, 1, 1), _smem_bytes(mtiles))
+        kernel = _load(cubin, SYMBOL, (288 if gate_warp else THREADS, 1, 1), _smem_bytes(mtiles))
         cu = _driver()
         _check(
             cu.cuFuncSetAttribute(
@@ -129,6 +148,22 @@ def stock_min_m() -> Optional[int]:
     return int(_mma_min_m(N, K, torch.bfloat16))
 
 
+def _shared_ptrs(shared, device, m):
+    """Check the per-rank BF16 shared expert projections before graph capture."""
+    if shared is None or m != 6:
+        return (0, 0)
+    up = getattr(getattr(shared, "gate_up_proj", None), "weight", None)
+    down = getattr(getattr(shared, "down_proj", None), "weight", None)
+    for weight, shape in ((up, (512, 4096)), (down, (4096, 256))):
+        if (
+            weight is None or weight.device != device or weight.dtype != torch.bfloat16
+            or tuple(weight.shape) != shape or not weight.is_contiguous()
+            or not weight.data_ptr() or weight.data_ptr() % 128
+        ):
+            return (0, 0)
+    return up.data_ptr(), down.data_ptr()
+
+
 class FusedRouterRoute:
     """Router GEMM + top-8 for one GLM-5.3-Flash MoE gate (weight [288, 4096] BF16, FP32 bias)."""
 
@@ -143,8 +178,20 @@ class FusedRouterRoute:
             and 5 <= self.min_rows <= self.max_rows <= 8
             and torch.cuda.get_device_capability(idx) == (10, 3)
         )
+        self.preload = (
+            self.verify and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_ROUTE_PRELOAD", "").strip() == "1"
+        )
+        if self.preload:
+            logger.info("H54 SM103 router preload requested for rows %d..%d", self.min_rows, self.max_rows)
+        self.gate_warp = self.preload and os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_WARP", "").strip() == "1"
+        if self.gate_warp:
+            logger.info("H54 SM103 nine-warp schedule for rows %d..%d", self.min_rows, self.max_rows)
+        self.shared_prefetch = self.gate_warp and os.environ.get(
+            "SGLANG_NVIDIA_MEGA_VERIFY_GATE_TP8_PREFETCH", ""
+        ).strip() == "1"
+        self._shared_logged = False
         self.kernels = {
-            mt: load_router_route(idx, mt, prof, fast_topk, self.verify)
+            mt: load_router_route(idx, mt, prof, fast_topk, self.verify, self.preload, self.gate_warp, self.shared_prefetch)
             for mt in (1, 2)
             if 8 * (mt - 1) < self.max_rows
         }
@@ -185,9 +232,17 @@ class FusedRouterRoute:
         logits_out: Optional[torch.Tensor] = None,
         stream: Optional[int] = None,
         prof: Optional[torch.Tensor] = None,
+        shared_experts=None,
     ) -> None:
         m = int(x.shape[0])
         kernel = self.kernels[1 if m <= 8 else 2]
+        extra = []
+        if self.shared_prefetch:
+            up, down = _shared_ptrs(shared_experts, x.device, m)
+            extra = [ctypes.c_void_p(up), ctypes.c_void_p(down)]
+            if up and not self._shared_logged:
+                logger.info("H54 verification router prefetch active for shared TP8 M6 weights")
+                self._shared_logged = True
         if stream is None:
             stream = torch.cuda.current_stream(x.device).cuda_stream
         _launch(
@@ -204,6 +259,7 @@ class FusedRouterRoute:
                 ctypes.c_int64(x.stride(0)),
                 ctypes.c_uint32(m),
                 ctypes.c_void_p(0 if prof is None else prof.data_ptr()),
+                *extra,
             ],
             stream,
             cluster=(CTAS, 1, 1),
