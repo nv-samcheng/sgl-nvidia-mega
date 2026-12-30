@@ -20,7 +20,7 @@ call ``cached_compile`` instead of ``cute.compile`` inside it. The disk key is
 - the compiler and runtime identity (CuTe DSL and FlashInfer files and versions,
   torch and its CUDA version, the driver version, Python, compute capability,
   device name and SM count, the CuTe DSL environment variables);
-- the megakernel's own environment variables in effect (``SGLANG_NVIDIA_MEGAKERNEL_*``
+- the megakernel's own environment variables in effect (``SGLANG_NVIDIA_MEGA*``, ``SGLANG_OPT_*``, ``MUSE_VR_*``
   and ``K31DRAFT_*``), so a value read inside a factory instead of passed to it
   still separates the entries.
 
@@ -64,7 +64,7 @@ from typing import Any, Callable
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA = 3
+_SCHEMA = 4  # H94: switch prefixes widened
 _PACKAGE_ROOT = Path(__file__).resolve().parents[1]  # .../sgl_nvidia_mega
 _CONTEXT: contextvars.ContextVar[list | None] = contextvars.ContextVar(
     "sgl_nvidia_mega_compile_factory", default=None
@@ -333,12 +333,20 @@ def _environment() -> dict:
     }
 
 
-_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGAKERNEL_", "K31DRAFT_")
+# H94: every switch family this package and SGLang read (SGLANG_NVIDIA_MEGA_* and SGLANG_OPT_* were missing,
+# so a factory reading one of them inside could load an entry compiled under another value)
+_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGA", "SGLANG_OPT_", "K31DRAFT_", "MUSE_VR_")
+
+
+# The switch-keyed cache tag is derived from the switches themselves; keep it out so the keys stay as in v1.
+_NOT_SWITCHES = ("SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE_TAG",)
 
 
 def _switches() -> list:
     return sorted(
-        (k, v) for k, v in os.environ.items() if k.startswith(_SWITCH_PREFIXES)
+        (k, v)
+        for k, v in os.environ.items()
+        if k.startswith(_SWITCH_PREFIXES) and k not in _NOT_SWITCHES
     )
 
 
