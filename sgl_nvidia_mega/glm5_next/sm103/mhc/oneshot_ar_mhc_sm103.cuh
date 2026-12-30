@@ -1680,7 +1680,7 @@ template <int kWorldSize, int kSinkhornIters, int kDeferredMode, bool kFastSinkh
           int kTail = 0, int kMinBlk = 1, bool kXFirst = false, int kOpt = 0>
 __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_kernel(
     const __grid_constant__ OneshotArMhcParams p) {
-    static_assert(kWorldSize == 2 || kWorldSize == 4 || kWorldSize == 8);
+    static_assert(kWorldSize == 2 || kWorldSize == 4 || kWorldSize == 8 || kWorldSize == 16);
     // H106 post-exchange chain options (PUSH tail only; every one bit-identical to kOpt = 0):
     //   1 HOIST: CTA 0 warp 0 loads hc_scale / hc_base for the mHC head before griddepcontrol.wait;
     //   2 ESTEP: CTA 0 writes row_steps[t] = step + 1 (relaxed) right after its mbarrier wait instead of a
@@ -1696,10 +1696,25 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     constexpr bool kSplitR = (kOpt & 4) != 0;
     constexpr bool kT256 = (kOpt & 8) != 0;
     constexpr bool kTp4Pipe = (kOpt & 16) != 0;
-    static_assert(!kTp4Pipe || (kWorldSize == 4 && kTail == 1 && kXFirst && kEarlyTrigger));
+    static_assert(!kTp4Pipe || ((kWorldSize == 4 || kWorldSize == 8 || kWorldSize == 16) &&
+                               kTail == 1 && kXFirst && kEarlyTrigger));
+    static_assert(kWorldSize != 8 || !kTp4Pipe || kOpt == 63);
+    // Warps 0 and 1 produce x and the 4x4 coefficients. Four
+    // independent consumers apply the residual transform in parallel.
+    constexpr bool kRelay = (kOpt & 32) != 0;
+    static_assert(!kRelay || (kTp4Pipe && kSplitR && (kDeferredMode == 0 || kDeferredMode == 2 || kWorldSize == 16)));
+    constexpr bool kReceive = kWorldSize == 16;
+    constexpr bool kDualRx = kReceive;
+    constexpr bool kPresend = (kOpt & 4096) != 0;
+    static_assert(!kPresend || (kReceive && kDeferredMode == 0));
+    static_assert(!kReceive || (kRelay && (kOpt == 63 || kOpt == 4159) &&
+                  kDeferredMode >= 0 && kDeferredMode <= 2));
     const int tid = threadIdx.x;   // 0..255
     const int warp = tid >> 5;     // 0..7
     const int lane = tid & 31;
+    // Warp 0 issues peer stores before loading its 24 FP32 weight vectors.
+    // Other warps retain the original prefetch before the dependency wait.
+    const bool late = kRelay && warp == 0;
     const int cr = blockIdx.x;     // == %cluster_ctarank (cluster spans x)
     const int t = blockIdx.y;      // row
     const int sub = warp >> 2;     // KERNEL-1 slice within this CTA (dot phase)
@@ -1743,15 +1758,17 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         cluster_arrive_release();
     }
 
-    // ---- Prologue (before PDL wait): ALL static weights this CTA needs.
+    // Prefetch static weights before the PDL wait except on the IPC warp of the relay.
     const float* fn[6];
     #pragma unroll
     for (int c = 0; c < 6; ++c) fn[c] = p.hc_fn + static_cast<int64_t>(wq + c * 4) * kDimK;
     float4 w[4][6];
     #pragma unroll
     for (int st = 0; st < 4; ++st) {
-        #pragma unroll
-        for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
+        if (!late) {
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
+        }
     }
     uint4 nw[4];
     if constexpr (kTail == 2) {
@@ -1789,6 +1806,200 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     if constexpr (kEStep) {
         if (cr == 0 && tid == 224) step_w7 = ld_acquire_gpu_u32(p.row_steps + t);
     }
+    // Local partial and IPC ring are independent of cluster DSMEM.
+    // Launch sends now. The reads of DSMEM still follow the cluster wait.
+    uint4 pre_local{};
+    uint32_t pre_step = 0u;
+    if (kRelay && warp == 0) {
+        const int h_off = cr * kClSlice + lane * 8;
+        const int64_t vec_off = static_cast<int64_t>(t) * kRowVecs + (h_off >> 3);
+        if constexpr (kDeferredMode == 2) {
+            float4* fp32_ptr = reinterpret_cast<float4*>(p.moe_fp32 + static_cast<int64_t>(t) * kHidden + h_off);
+            float4 f0 = ld_global_cg_f4(fp32_ptr + 0);
+            float4 f1 = ld_global_cg_f4(fp32_ptr + 1);
+            const float4 z4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            fp32_ptr[0] = z4;
+            fp32_ptr[1] = z4;
+            float local_acc[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
+            if (p.moe_shared != nullptr) {
+                const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 sf = __bfloat1622float2(s2[i]);
+                    local_acc[2 * i + 0] = add_f32(local_acc[2 * i + 0], sf.x);
+                    local_acc[2 * i + 1] = add_f32(local_acc[2 * i + 1], sf.y);
+                }
+            }
+            pre_local = pack_fp32_to_u4(local_acc);
+        } else if constexpr (kDeferredMode == 1) {
+            float local_acc[8];
+            if (kWorldSize < 8 && p.moe_shared != nullptr) {
+                const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 f = __bfloat1622float2(s2[i]);
+                    local_acc[2 * i + 0] = f.x;
+                    local_acc[2 * i + 1] = f.y;
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) local_acc[i] = 0.0f;
+            }
+            const int row_w = t * p.moe_weights_row_stride;
+            const int row_p = t * p.moe_perm_row_stride;
+            const int h_vec = h_off >> 3;
+            if (p.moe_top_k == 8) {
+                int pidx[8];
+                float ew[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    pidx[e] = __ldg(p.moe_perm_idx + row_p + e);
+                    ew[e] = p.moe_weights_fp32
+                        ? __ldg(reinterpret_cast<const float*>(p.moe_weights) + row_w + e)
+                        : __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(p.moe_weights) + row_w + e));
+                }
+                uint4 r_u4[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (pidx[e] >= 0) {
+                        const int64_t r_vec_off = static_cast<int64_t>(pidx[e]) * kRowVecs + h_vec;
+                        r_u4[e] = reinterpret_cast<const uint4*>(p.moe_routed)[r_vec_off];
+                    }
+                }
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    if (pidx[e] < 0) continue;
+                    const float wt = ew[e];
+                    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&r_u4[e]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f = __bfloat1622float2(r2[i]);
+                        local_acc[2 * i + 0] = __fmaf_rn(f.x, wt, local_acc[2 * i + 0]);
+                        local_acc[2 * i + 1] = __fmaf_rn(f.y, wt, local_acc[2 * i + 1]);
+                    }
+                }
+            } else {
+                for (int e = 0; e < p.moe_top_k; ++e) {
+                    const int perm_idx = __ldg(p.moe_perm_idx + row_p + e);
+                    if (perm_idx < 0) continue;
+                    const float wt = p.moe_weights_fp32
+                        ? __ldg(reinterpret_cast<const float*>(p.moe_weights) + row_w + e)
+                        : __bfloat162float(__ldg(reinterpret_cast<const __nv_bfloat16*>(p.moe_weights) + row_w + e));
+                    const int64_t r_vec_off = static_cast<int64_t>(perm_idx) * kRowVecs + h_vec;
+                    const uint4 r_u4 = reinterpret_cast<const uint4*>(p.moe_routed)[r_vec_off];
+                    const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&r_u4);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f = __bfloat1622float2(r2[i]);
+                        local_acc[2 * i + 0] = __fmaf_rn(f.x, wt, local_acc[2 * i + 0]);
+                        local_acc[2 * i + 1] = __fmaf_rn(f.y, wt, local_acc[2 * i + 1]);
+                    }
+                }
+            }
+            if constexpr (kWorldSize >= 8) {
+                // H80: stock TP8 (compute_deferred_moe_u4) order: routed experts first, then + shared.
+                if (p.moe_shared != nullptr) {
+                    const uint4 sh_u4 = reinterpret_cast<const uint4*>(p.moe_shared)[vec_off];
+                    const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&sh_u4);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        float2 f = __bfloat1622float2(s2[i]);
+                        local_acc[2 * i + 0] = add_f32(local_acc[2 * i + 0], f.x);
+                        local_acc[2 * i + 1] = add_f32(local_acc[2 * i + 1], f.y);
+                    }
+                }
+            }
+            pre_local = pack_fp32_to_u4(local_acc);
+        } else {
+            pre_local = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
+        }
+        pre_step = ld_acquire_gpu_u32(p.row_steps + t);
+        if constexpr (!kPresend) {
+            const uint4 v = tp4_canon(pre_local);
+            const int64_t off = static_cast<int64_t>(pre_step & 3u) * p.slot_stride_u4 + vec_off;
+            if constexpr (kWorldSize == 8 || kWorldSize == 16) {
+                // Each sender multicasts its own lane.
+                multimem_st_sys_u4(p.mc_buf + off + static_cast<int64_t>(p.rank) * p.lane_stride_u4, v);
+            } else {
+                st_sys_u4(p.peer_buf[0] + off, v);
+                st_sys_u4(p.peer_buf[1] + off + p.lane_stride_u4, v);
+                st_sys_u4(p.peer_buf[2] + off + 2 * p.lane_stride_u4, v);
+            }
+        }
+        if constexpr (kReceive) {
+            // The sign of a local zero remains available to its owner's sum.
+            // smem_hi is only consumed by the RMS tail after the dot barrier.
+            smem_hi[lane] = pre_local;
+            asm volatile("barrier.cta.arrive 4, %0;" :: "n"(96) : "memory");
+            const uint4 marker = make_uint4(kSentU32, kSentU32, kSentU32, kSentU32);
+            const int64_t clear = static_cast<int64_t>((pre_step + 2u) & 3u) * p.slot_stride_u4 + vec_off;
+            #pragma unroll
+            for (int r = 0; r < 16; ++r)
+                st_sys_u4(p.my_buf + clear + static_cast<int64_t>(r) * p.lane_stride_u4, marker);
+        }
+    }
+    if (kReceive && (warp == 6 || (kDualRx && warp == 7))) {
+        // An independent packet snapshot per rank. All eight words for the
+        // local rank are taken unmodified from warp 0, including signed zeros.
+        constexpr int count = 8;
+        const int first = kDualRx && warp == 7 ? 8 : 0;
+        const int64_t vec = static_cast<int64_t>(t) * kRowVecs + cr * (kClSlice / 8) + lane;
+        const uint32_t epoch = ld_acquire_gpu_u32(p.row_steps + t);
+        const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * p.slot_stride_u4 + vec
+                         + static_cast<int64_t>(first) * p.lane_stride_u4;
+        uint4 rq[count];
+        const uint32_t todo = ((0xffffu & ~(1u << p.rank)) >> first) & ((1u << count) - 1u);
+        #pragma unroll
+        for (int r = 0; r < count; ++r) {
+            if (r + first != p.rank) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * p.lane_stride_u4);
+            else rq[r] = make_uint4(0u, 0u, 0u, 0u);
+        }
+        asm volatile("barrier.cta.sync 4, %0;" :: "n"(96) : "memory");
+        #pragma unroll
+        for (int r = 0; r < count; ++r)
+            if (r + first == p.rank) rq[r] = smem_hi[lane];
+        ppoll2_wait<count>(rq, base, p.lane_stride_u4, todo, p.deadline_ns);
+        // Keep the absolute rank 0..15 FP32 recurrence. Warp 6 passes the
+        // exact 8-float partial across barrier 5 after consuming ranks 0..7.
+        float acc[8] = {};
+        if (kDualRx && warp == 7) {
+            asm volatile("barrier.cta.sync 5, 64;" ::: "memory");
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const uint4 carry = smem_hi[32 * (1+j) + lane];
+                acc[4*j + 0] = __uint_as_float(carry.x);
+                acc[4*j + 1] = __uint_as_float(carry.y);
+                acc[4*j + 2] = __uint_as_float(carry.z);
+                acc[4*j + 3] = __uint_as_float(carry.w);
+            }
+        }
+        #pragma unroll
+        for (int r = 0; r < count; ++r) acc_u4_fp32(acc, rq[r]);
+        if (kDualRx && warp == 6) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                smem_hi[32 * (1+j) + lane] = make_uint4(__float_as_uint(acc[4*j]),
+                    __float_as_uint(acc[4*j+1]), __float_as_uint(acc[4*j+2]), __float_as_uint(acc[4*j+3]));
+            }
+            asm volatile("barrier.cta.arrive 5, 64;" ::: "memory");
+        } else {
+            smem_xv[lane] = pack_fp32_to_u4(acc);
+            asm volatile("barrier.cta.arrive 2, 192;" ::: "memory");
+        }
+    }
+    float first_comb = 0.f;
+    if (kRelay && warp == 1) {
+        first_comb = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
+    }
+    if (late) {
+        #pragma unroll
+        for (int st = 0; st < 4; ++st) {
+            #pragma unroll
+            for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
+        }
+    }
     if constexpr (kTail >= 1) cluster_wait_acquire();
     // Push targets: CTA 0's buffers (kTail 1). kTail 2 maps per destination below.
     const uint32_t recv_r0 = (kTail == 1) ? mapa_shared_cluster(smem_addr_u32(&smem_recv_r[0]), 0u) : 0u;
@@ -1802,7 +2013,14 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     uint32_t clear_slot = (step + 2u) & 3u;
 
     // Deferred Sinkhorn of the previous boundary (warp 1, overlapped with warp 0's AR).
-    if (p.comb_in_raw && warp == 1) {
+    if constexpr (kRelay) {
+        if (warp == 1) {
+            const float craw = first_comb;
+            const float cfin = p.comb_in_raw ? tp4_sinkhorn<kSinkhornIters>(craw, p.hc_eps) : craw;
+            if (lane < 16) smem_comb[lane] = cfin;
+            asm volatile("barrier.cta.arrive 2, 192;" ::: "memory");
+        }
+    } else if (p.comb_in_raw && warp == 1) {
         const float craw = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
         const float cfin = kTp4Pipe ? tp4_sinkhorn<kSinkhornIters>(craw, p.hc_eps)
                                    : sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
@@ -1811,13 +2029,15 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     }
 
     // ---- Phase 0 + 1a (warp 0: lanes 0-15 = slice 0, 16-31 = slice 1; KERNEL 1's tid < 16 work).
-    if (warp == 0) {
+    if (!kReceive && warp == 0) {
         float sq_local = 0.0f;
         const int h_off = cr * kClSlice + lane * 8;
         const int64_t vec_off = static_cast<int64_t>(t) * kRowVecs + (h_off >> 3);
 
         uint4 local_u4;
-        if constexpr (kDeferredMode == 2) {
+        if constexpr (kRelay) {
+            local_u4 = pre_local;
+        } else if constexpr (kDeferredMode == 2) {
             float4* fp32_ptr = reinterpret_cast<float4*>(p.moe_fp32 + static_cast<int64_t>(t) * kHidden + h_off);
             float4 f0 = ld_global_cg_f4(fp32_ptr + 0);
             float4 f1 = ld_global_cg_f4(fp32_ptr + 1);
@@ -1920,13 +2140,15 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             local_u4 = reinterpret_cast<const uint4*>(p.x_local)[vec_off];
         }
         if constexpr (kXFirst) {
-            step = ld_acquire_gpu_u32(p.row_steps + t);
+            step = kRelay ? pre_step : ld_acquire_gpu_u32(p.row_steps + t);
             slot = step & 3u;
             clear_slot = (step + 2u) & 3u;
         }
         const uint4 send_u4 = kTp4Pipe ? tp4_canon(local_u4) : canon_u4(local_u4);
 
-        if constexpr (kWorldSize == 8) {
+        if constexpr (kRelay) {
+            // Already posted before cluster_wait_acquire().
+        } else if constexpr (kWorldSize == 8) {
             // H80 TP8 (2 trays, MNNVL fabric ring [4 slots][8 lanes][max_m][512]): lane = sender rank, as the
             // stock oneshot_mnnvl_tp8 ring. One NVSwitch multicast store (or 7 unicast stores).
             const int64_t my_lane_off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off +
@@ -1965,17 +2187,19 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         ARMHC_TS(2);
 
         float post[4], comb[16];
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) post[i] = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + i);
-        if (!p.comb_in_raw) {
-            #pragma unroll
-            for (int i = 0; i < 16; ++i) comb[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i);
-        }
-
-        const __nv_bfloat16* r_in_row = p.residual + static_cast<int64_t>(t) * kDimK;
         uint4 rv[4];
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
+        if constexpr (!kRelay) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) post[i] = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + i);
+            if (!p.comb_in_raw) {
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) comb[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i);
+            }
+
+            const __nv_bfloat16* r_in_row = p.residual + static_cast<int64_t>(t) * kDimK;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
+        }
 
         float acc_x[8];
         if constexpr (kWorldSize == 8) {
@@ -1994,7 +2218,27 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
                 else rq[r] = local_u4;
             }
 #ifdef ARMHC_PPOLL2
-            ppoll2_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+            if constexpr (kRelay) {
+                // Test all BF16 halves of every pending rank in parallel.
+                // Each rank retains the first complete vector until the sum.
+                uint32_t todo = 0xffu & ~(1u << p.rank);
+                PollDeadline dl;
+                while (true) {
+                    uint32_t missing = 0u;
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        if (tp4_missing(rq[r]) & 0x80008000u) missing |= 1u << r;
+                    todo &= missing;
+                    if (!todo) break;
+                    if (dl.expired(p.deadline_ns)) __trap();
+                    #pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        if ((todo >> r) & 1u)
+                            rq[r] = ld_sys_u4(p.my_buf + slot_off + static_cast<int64_t>(r) * p.lane_stride_u4);
+                }
+            } else {
+                ppoll2_wait<8>(rq, p.my_buf + slot_off, p.lane_stride_u4, 0xffu & ~(1u << p.rank), p.deadline_ns);
+            }
 #else
             {
                 PollDeadline dl;
@@ -2098,7 +2342,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 #endif
         }
         ARMHC_TS(3);
-        if (p.comb_in_raw) {
+        if (!kRelay && p.comb_in_raw) {
             asm volatile("barrier.cta.sync 1, 64;" ::: "memory");
             #pragma unroll
             for (int i = 0; i < 16; ++i) comb[i] = smem_comb[i];
@@ -2106,7 +2350,10 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 
         const uint4 xv = pack_fp32_to_u4(acc_x);
         __nv_bfloat16* r_out_row = p.residual_out + static_cast<int64_t>(t) * kDimK;
-        if constexpr (kSplitR) {
+        if constexpr (kRelay) {
+            smem_xv[lane] = xv;
+            asm volatile("barrier.cta.arrive 2, 192;" ::: "memory");
+        } else if constexpr (kSplitR) {
             // H106: hand x to the stream-1..3 warps (2, 3, 5), then stream 0 here. The sum of squares follows
             // after the block barrier (warp 0, from smem_r).
             smem_xv[lane] = xv;
@@ -2177,13 +2424,14 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         }
         }  // !kSplitR (R_new streams + sum of squares)
         ARMHC_TS(4);
-    } else if (kSplitR && (warp == 2 || warp == 3 || warp == 5)) {
-        // H106 SPLITR stream warps: stream c = 1 (warp 2), 2 (warp 3), 3 (warp 5) of the 8 elements of each lane.
-        const int c = (warp == 2) ? 1 : (warp == 3) ? 2 : 3;
+    } else if (kRelay ? (warp >= 2 && warp <= 5) : (kSplitR && (warp == 2 || warp == 3 || warp == 5))) {
+        // The relay places streams 0..3 on warps 2..5. Its two producers and
+        // four consumers join the same 192-thread named barrier exactly once.
+        const int c = kRelay ? (warp - 2) : ((warp == 2) ? 1 : (warp == 3) ? 2 : 3);
         const int h_off = cr * kClSlice + lane * 8;
         const float post_c = __ldg(p.prev_post + static_cast<int64_t>(t) * 4 + c);
         float cm[4];
-        if (!p.comb_in_raw) {
+        if (!kRelay && !p.comb_in_raw) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) cm[i] = __ldg(p.prev_comb + static_cast<int64_t>(t) * 16 + i * 4 + c);
         }
@@ -2191,8 +2439,12 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         uint4 rv[4];
         #pragma unroll
         for (int r = 0; r < 4; ++r) rv[r] = *reinterpret_cast<const uint4*>(r_in_row + r * kHidden + h_off);
-        asm volatile("barrier.cta.sync 2, 128;" ::: "memory");
-        if (p.comb_in_raw) {
+        if constexpr (kRelay) {
+            asm volatile("barrier.cta.sync 2, 192;" ::: "memory");
+        } else {
+            asm volatile("barrier.cta.sync 2, 128;" ::: "memory");
+        }
+        if (kRelay || p.comb_in_raw) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) cm[i] = smem_comb[i * 4 + c];
         }
@@ -3250,6 +3502,7 @@ inline cudaError_t set_cluster_attr_h106() {
     if constexpr (W == 4 && (D == 0 || D == 2)) {
         if ((e = set_cluster_attr<4, D, false, true, 1, 1, true, 19>()) != cudaSuccess) return e;
         if ((e = set_cluster_attr<4, D, false, true, 1, 1, true, 31>()) != cudaSuccess) return e;
+        if ((e = set_cluster_attr<4, D, false, true, 1, 1, true, 63>()) != cudaSuccess) return e;
     }
 #ifdef ARMHC_H106_ALL
     if ((e = set_cluster_attr<W, D, false, true, 1, 1, true, 1>()) != cudaSuccess) return e;
@@ -3341,6 +3594,10 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
     if (world_size == 4 && (flags & (518 | 32 | (1 << 14))) == (518 | (1 << 14)) &&
         p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f) {
         const bool split = ((flags >> 10) & 15) == 15;
+        if (split && (p.M == 5 || p.M == 6) && (flags & (1 << 15))) {
+            if (deferred_mode == 0) return launch_cluster_impl<4, 0, false, true, 1, 1, true, 63>(p, stream);
+            if (deferred_mode == 2) return launch_cluster_impl<4, 2, false, true, 1, 1, true, 63>(p, stream);
+        }
         if (deferred_mode == 0) {
             if (split) return launch_cluster_impl<4, 0, false, true, 1, 1, true, 31>(p, stream);
             return launch_cluster_impl<4, 0, false, true, 1, 1, true, 19>(p, stream);
@@ -3354,7 +3611,25 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
     CL_DISPATCH_W(4)
 #undef CL_DISPATCH_W
 #undef CL_DISPATCH_F
+    if (world_size == 16) {
+        constexpr int required = 518 | (15 << 10);
+        if ((flags & (required | 1 | 8 | 16 | 32)) != required || !p.mc_buf || !p.my_buf ||
+            p.M <= 0 || p.M > 7 || p.rank < 0 || p.rank >= 16 ||
+            !(p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f)) return cudaErrorInvalidValue;
+        if (deferred_mode == 0) return launch_cluster_impl<16, 0, false, true, 1, 1, true, 63>(p, stream);
+        if (deferred_mode == 1) return launch_cluster_impl<16, 1, false, true, 1, 1, true, 63>(p, stream);
+        if (deferred_mode == 2) return launch_cluster_impl<16, 2, false, true, 1, 1, true, 63>(p, stream);
+        return cudaErrorInvalidValue;
+    }
     if (world_size == 8) {  // H80: TP8 served subset only (early PDL; no WS / LOWREG / SPREAD / fast Sinkhorn)
+        // The multicast address is validated before the first launch.
+        // Preserve unicast, all other widths and the packed-expert mode.
+        constexpr int need = 518 | (15 << 10) | (1 << 19);
+        if ((flags & (need | 1 | 8 | 16 | 32)) == need && p.mc_buf != nullptr &&
+            (p.M == 5 || p.M == 6) && p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f) {
+            if (deferred_mode == 0) return launch_cluster_impl<8, 0, false, true, 1, 1, true, 63>(p, stream);
+            if (deferred_mode == 2) return launch_cluster_impl<8, 2, false, true, 1, 1, true, 63>(p, stream);
+        }
 #define CL8_D(D)                                                                                     \
         if (!(flags & 2) || (flags & (1 | 8 | 16 | 32))) return cudaErrorInvalidValue;              \
         if ((flags & 4) && (flags & 512) && ((flags >> 10) & 15))                                    \
@@ -3476,10 +3751,47 @@ inline cudaError_t set_cluster_attr_w8() {
     if ((e = set_cluster_attr<8, D, false, true>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr<8, D, false, true, 1>()) != cudaSuccess) return e;
     if ((e = set_cluster_attr_h106<8, D>()) != cudaSuccess) return e;
+    if constexpr (D == 0 || D == 2) {
+        if ((e = set_cluster_attr<8, D, false, true, 1, 1, true, 63>()) != cudaSuccess) return e;
+    }
     return set_cluster_attr<8, D, false, true, 1, 1, true>();
 }
 
+template <int D, int Opt=63>
+inline int prepare_mcast16() {
+    if (set_cluster_attr<16, D, false, true, 1, 1, true, Opt>() != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    auto kern = oneshot_ar_mhc_cluster_kernel<16, 20, D, false, true, 1, 1, true, Opt>;
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = dim3(kClCtas, 8, 1);
+    cfg.blockDim = dim3(kClThreads, 1, 1);
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeClusterDimension;
+    attr[0].val.clusterDim.x = kClCtas;
+    attr[0].val.clusterDim.y = 1;
+    attr[0].val.clusterDim.z = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    int active = 0;
+    if (cudaOccupancyMaxActiveClusters(&active, kern, &cfg) != cudaSuccess) {
+        cudaGetLastError();
+        return 0;
+    }
+    return active;
+}
+
 inline int prepare_cluster_path(int world_size) {
+    if (world_size == 16) {
+        const int plain = prepare_mcast16<0>();
+        const int direct = prepare_mcast16<0, 4159>();
+        const int a = plain < direct ? plain : direct;
+        const int b = prepare_mcast16<1>();
+        const int c = prepare_mcast16<2>();
+        const int n = a < b ? a : b;
+        return n < c ? n : c;
+    }
     if (world_size == 8) {  // H80
         cudaError_t e8 = set_cluster_attr_w8<0>();
         if (e8 == cudaSuccess) e8 = set_cluster_attr_w8<1>();

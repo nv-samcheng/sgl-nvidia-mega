@@ -663,6 +663,28 @@ class _GrammarStep:
         return self.mask
 
 
+def _make_output_ring(output_layout, device, pack):
+    """Two flat int32 outputs can share one contiguous slot for readback."""
+    (ids_shape, ids_dtype), (lens_shape, lens_dtype) = output_layout
+    if (
+        pack
+        and ids_dtype == lens_dtype == torch.int32
+        and len(ids_shape) == len(lens_shape) == 1
+        and 0 < ids_shape[0] <= 4096
+        and 0 < lens_shape[0] <= 64
+    ):
+        n = ids_shape[0]
+        ring = torch.empty(
+            (_OUTPUT_RING_SIZE, n + lens_shape[0]), dtype=ids_dtype, device=device
+        )
+        return ring[:, :n], ring[:, n:], ring
+    ids, lens = (
+        torch.empty((_OUTPUT_RING_SIZE, *shape), dtype=dtype, device=device)
+        for shape, dtype in output_layout
+    )
+    return ids, lens, None
+
+
 @dataclasses.dataclass
 class _StepGraph:
     """One captured decode step and everything its replays read or write."""
@@ -685,6 +707,7 @@ class _StepGraph:
     ring_views: List[Tuple[torch.Tensor, torch.Tensor]] = dataclasses.field(
         default_factory=list
     )
+    packed_views: Optional[List[tuple]] = None
     # Simulated acceptance: device length read by the graph and the arguments
     # of the host draw.
     sim_accept_len: Optional[torch.Tensor] = None
@@ -1014,7 +1037,10 @@ class EagleStepCudaGraphRunner:
         step = self._steps.get(key)
         if (
             step is None
-            or step.sim_accept_len is None
+            or (
+                step.sim_accept_len is None
+                and not (self._h137_folds and self._h79_pending is not None)
+            )
             or not all(backend.graph_epoch == epoch for backend, epoch in step.stage_graphs)
         ):
             # Not a replay of a captured key: the deferred gather runs now, before any
@@ -1287,9 +1313,15 @@ class EagleStepCudaGraphRunner:
         # Allocated outside the capture: a replay's outputs must survive the next
         # replay, so they cannot share memory with the graph's intermediates.
         ring_slot = torch.zeros(1, dtype=torch.int64, device=self.device)
-        ring_next_token_ids, ring_accept_lens = (
-            torch.empty((_OUTPUT_RING_SIZE, *shape), dtype=dtype, device=self.device)
-            for shape, dtype in output_layout
+        ring_next_token_ids, ring_accept_lens, packed = _make_output_ring(
+            output_layout,
+            self.device,
+            pack=(
+                os.environ.get("SGLANG_OPT_SPEC_PACKED_READBACK") == "1"
+                and os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_RING_PUBLISH") == "1"
+                and switches.enabled("SGLANG_OPT_SPEC_STEP_GRAPH_RING_COMMIT_ONE_LAUNCH")
+                and getattr(self, "_h44_publish_target", None) is not None
+            ),
         )
         # Simulated acceptance (benchmarking): whenever the step applies it, the
         # length comes from this device scalar, drawn on the host per replay.
@@ -1420,6 +1452,10 @@ class EagleStepCudaGraphRunner:
                 f"simulated acceptance applied {len(draw_args)} times (expected 1)"
             )
         result.extra_keep_alive_refs = []
+        views = [
+            (ring_next_token_ids[i], ring_accept_lens[i])
+            for i in range(_OUTPUT_RING_SIZE)
+        ]
         return _StepGraph(
             graph=graph,
             input_names=names,
@@ -1429,10 +1465,11 @@ class EagleStepCudaGraphRunner:
             ring_slot=ring_slot,
             ring_next_token_ids=ring_next_token_ids,
             ring_accept_lens=ring_accept_lens,
-            ring_views=[
-                (ring_next_token_ids[i], ring_accept_lens[i])
-                for i in range(_OUTPUT_RING_SIZE)
-            ],
+            ring_views=views,
+            packed_views=(
+                [(packed[i], *pair) for i, pair in enumerate(views)]
+                if packed is not None else None
+            ),
             sim_accept_len=sim_accept_len if draw_args else None,
             sim_draw_args=draw_args[0] if draw_args else None,
             grammar=grammar,
@@ -1534,20 +1571,27 @@ class EagleStepCudaGraphRunner:
         sim_loaded = False
         if (
             self._small_copy is not None
-            and step.sim_accept_len is not None
+            and (
+                step.sim_accept_len is not None
+                or (self._h137_folds and self._h79_pending is not None)
+            )
             and switches.enabled(switches.H27_HOST_INTS)
             and switches.enabled(switches.H44_PRELUDE)
         ):
-            # H44: the input copy and the drawn simulated length in one launch (same draw,
-            # same generator, once per replay; same bytes to the same buffers).
+            # Native verification uses the same folded input kernel with no
+            # injected host scalar. Only simulated replay advances its RNG.
             from sglang.srt.speculative import h44_glue
-            from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
 
-            acc_len, method, max_len, generator = step.sim_draw_args
-            value = int(
-                sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
-            )
-            sim_loaded = True
+            int_dsts, int_values = (), ()
+            if step.sim_accept_len is not None:
+                from sglang.srt.speculative.spec_utils import sample_simulated_acc_len
+
+                acc_len, method, max_len, generator = step.sim_draw_args
+                value = int(
+                    sample_simulated_acc_len(acc_len, method, max_len, generator=generator)
+                )
+                int_dsts, int_values = (step.sim_accept_len,), ((value,),)
+                sim_loaded = True
             pending, self._h79_pending = self._h79_pending, None
             h79_done = False
             folds, self._h137_folds = getattr(self, "_h137_folds", None), None
@@ -1580,12 +1624,12 @@ class EagleStepCudaGraphRunner:
                             gathers.append((f.src, f.idx, step.static_inputs[i], f.out))
                     if gathers:
                         h79_done = h137_glue.prelude(
-                            c_dst, c_src, (step.sim_accept_len,), ((value,),),
+                            c_dst, c_src, int_dsts, int_values,
                             pending, step.static_inputs[gi[0]], gathers,
                         )
                     else:
                         h79_done = h79_glue.prelude(
-                            c_dst, c_src, (step.sim_accept_len,), ((value,),),
+                            c_dst, c_src, int_dsts, int_values,
                             pending, step.static_inputs[gi[0]],
                         )
                     if h79_done:
@@ -1598,8 +1642,8 @@ class EagleStepCudaGraphRunner:
                         h79_done = h79_glue.prelude(
                             [step.static_inputs[i] for i in range(len(live_inputs)) if i != gi[0]],
                             [live_inputs[i] for i in range(len(live_inputs)) if i != gi[0]],
-                            (step.sim_accept_len,),
-                            ((value,),),
+                            int_dsts,
+                            int_values,
                             pending,
                             step.static_inputs[gi[0]],
                         )
@@ -1613,8 +1657,8 @@ class EagleStepCudaGraphRunner:
                     h79_done = h79_glue.prelude(
                         [step.static_inputs[i] for i in keep],
                         [live_inputs[i] for i in keep],
-                        (step.sim_accept_len,),
-                        ((value,),),
+                        int_dsts,
+                        int_values,
                         pending,
                         step.static_inputs[gi[0]],
                     )
@@ -1626,7 +1670,7 @@ class EagleStepCudaGraphRunner:
                                 torch.equal(step.static_inputs[i], live_inputs[i].to(step.static_inputs[i].dtype))
                                 for i in keep
                             )
-                            and int(step.sim_accept_len.item()) == value
+                            and (not sim_loaded or int(step.sim_accept_len.item()) == value)
                         )
                 if not h79_done:
                     # Not applicable: the stock gather first, then H44's path below.
@@ -1639,8 +1683,8 @@ class EagleStepCudaGraphRunner:
                 folds = None
             if h79_done:
                 path = "h79_prelude"
-            elif h44_glue.small_copy_with_ints(
-                step.static_inputs, live_inputs, (step.sim_accept_len,), ((value,),)
+            elif sim_loaded and h44_glue.small_copy_with_ints(
+                step.static_inputs, live_inputs, int_dsts, int_values
             ):
                 path = "fused_ints"
                 if h44_glue.CHECK:
@@ -1649,11 +1693,11 @@ class EagleStepCudaGraphRunner:
                         for a, b in zip(step.static_inputs, live_inputs)
                     ) and int(step.sim_accept_len.item()) == value
                     h44_glue.record_check("prelude", ok)
-            else:
+            elif sim_loaded:
                 path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
                 from sglang.kernels.ops.memory.small_copy import write_host_ints
 
-                write_host_ints((step.sim_accept_len,), ((value,),))
+                write_host_ints(int_dsts, int_values)
         if path is None:
             self._h79_flush()
             path = _copy_step_inputs(step.static_inputs, live_inputs, self._small_copy)
@@ -1703,6 +1747,8 @@ class EagleStepCudaGraphRunner:
         template = step.result
         result = copy.copy(template)
         result.next_token_ids, result.accept_lens = step.ring_views[slot]
+        if step.packed_views is not None:
+            result.packed_readback = step.packed_views[slot]
         result.next_draft_input = copy.copy(template.next_draft_input)
         if template.logits_output is not None:
             result.logits_output = copy.copy(template.logits_output)

@@ -81,12 +81,19 @@ static void cluster_mode_init() {
     if (h106 && (g_cl.flags & 518) == 518 && !(g_cl.flags & 32)) g_cl.flags |= h106 << 10;
     if (env_int("SGLANG_NVIDIA_MEGAKERNEL_TP4_MHC_PIPE", 0) == 1)
         g_cl.flags |= 1 << 14;
+    if (env_int("SGLANG_NVIDIA_MEGA_TP4_MHC_RELAY", 0) == 1) g_cl.flags |= 1 << 15;
+    if (env_int("SGLANG_NVIDIA_MEGA_ARMHC_TP8_RELAY", 0) == 1) g_cl.flags |= 1 << 19;
     g_cl.max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_MAX_M", 8);
     g_cl.rpc_max_m = env_int("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M", 0);
 }
 
 static void cluster_prepare(int world_size) {
     g_cl.max_active = oneshot_ar_mhc::prepare_cluster_path(world_size);
+    if (world_size == 16) {
+        g_cl.max_active_rpc = g_cl.max_active_ws = 0;
+        g_cl.prepared_ws = world_size;
+        return;
+    }
     g_cl.max_active_rpc = oneshot_ar_mhc::prepare_cluster_rpc_path(world_size);
     {
         const int cv = env_int("SGLANG_NVIDIA_MEGA_ARMHC_WS_CARVEOUT", -1);
@@ -144,6 +151,7 @@ static int cluster_rpc(int M, int world_size, bool use_pdl, int64_t splits_k_ove
         // First use is expected outside graph capture (warmup); prepare is idempotent.
         cluster_prepare(world_size);
     }
+    if (world_size == 16) return M > 0 && M <= 7 && M <= g_cl.max_active && M <= g_cl.max_m ? 1 : 0;
     // One 16-CTA cluster per row: rows beyond the co-resident cluster count would serialize.
     if (M <= g_cl.max_m && g_cl.max_active > 0 && M <= g_cl.max_active) return 1;
     // H48: the WS kernel (flags bit5 with PUSH + early PDL) co-resides 2 CTAs per SM.
@@ -153,6 +161,41 @@ static int cluster_rpc(int M, int world_size, bool use_pdl, int64_t splits_k_ove
         if (rpc >= 2 && rpc <= 4) return rpc;
     }
     return 0;
+}
+
+// Single-use host contract for graph capture. The launch records the remote
+// stores on this stream. Only the corresponding mHC may consume that slot.
+struct PendingKdaMcast {
+    const IpcRingState* ring = nullptr;
+    const void* y = nullptr;
+    const void* steps = nullptr;
+    cudaStream_t stream = nullptr;
+};
+static thread_local PendingKdaMcast g_pending_kda;
+
+static bool kda_mcast16_ready(int64_t ring_id) {
+    if (ring_id < 0 || ring_id >= 4) return false;
+    const IpcRingState& st = g_rings[ring_id];
+    return st.world_size == 16 && st.max_m >= 6 && st.mc_buf != nullptr &&
+           cluster_rpc(6, 16, true, 0) == 1 && g_cl.flags == 15878;
+}
+
+static std::vector<int64_t> arm_kda_mcast16(int64_t ring_id, torch::Tensor y, torch::Tensor steps) {
+    TORCH_CHECK(!g_pending_kda.ring, "pending KDA exchange was not consumed");
+    TORCH_CHECK(ring_id >= 0 && ring_id < 4, "ring index");
+    const IpcRingState& st = g_rings[ring_id];
+    TORCH_CHECK(kda_mcast16_ready(ring_id), "TP16 KDA requires the 6-row relay");
+    TORCH_CHECK(y.is_cuda() && y.device() == steps.device() && y.is_contiguous() &&
+                y.dim() == 2 && y.size(0) >= 6 && y.size(1) == 4096 && y.scalar_type() == at::kBFloat16 &&
+                steps.is_contiguous() && steps.numel() >= 6 && steps.scalar_type() == at::kInt,
+                "invalid KDA output or row counters");
+    g_pending_kda = {&st, y.data_ptr(), steps.data_ptr(), at::cuda::getCurrentCUDAStream().stream()};
+    // Each element points at this sender's lane in slot zero. The unit
+    // for the stride is one word of two BF16s.
+    std::vector<int64_t> layout;
+    layout.push_back(reinterpret_cast<int64_t>(st.mc_buf + st.rank * st.lane_stride_u4));
+    layout.push_back(4 * st.slot_stride_u4);
+    return layout;
 }
 
 static bool cluster_path_ok(int M, int world_size, bool use_pdl, int64_t splits_k_override) {
@@ -166,6 +209,21 @@ static cudaError_t dispatch_ar_mhc(
     const int cf = g_next_comb_flags;
     g_next_comb_flags = 0;
     const int rpc = cluster_rpc(p.M, st.world_size, use_pdl, splits_k_override);
+    if (st.world_size == 16) {
+        TORCH_CHECK(st.mc_buf != nullptr && rpc == 1 && st.max_m >= p.M,
+                    "16-rank mHC requires a mapped multicast buffer and one active cluster per row");
+    }
+    if (g_pending_kda.ring) {
+        const auto pending = g_pending_kda;
+        g_pending_kda = {};
+        TORCH_CHECK(pending.ring == &st && pending.y == p.x_local && pending.steps == p.row_steps &&
+                    pending.stream == stream && deferred_mode == 0 && p.M == 6 && rpc == 1 &&
+                    st.world_size == 16 && st.mc_buf != nullptr && g_cl.flags == 15878 && p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f,
+                    "KDA peer stores must be consumed by the matching 6-row TP16 relay");
+        p.comb_in_raw = cf & 1;
+        p.comb_out_raw = (cf >> 1) & 1;
+        return oneshot_ar_mhc::launch_cluster_impl<16, 0, false, true, 1, 1, true, 4159>(p, stream);
+    }
     if (st.world_size == 8 && rpc < 1) {
         g_next_comb_flags = 0;
         TORCH_CHECK(false, "oneshot_ar_mhc TP8 ring: no cluster path for M=", p.M, " (RPC=1 or the H95 RPC 2..4)");
@@ -208,7 +266,7 @@ std::vector<int64_t> set_ar_mhc_cluster_mode(int64_t enabled, int64_t flags, int
     if (enabled >= 0) g_cl.enabled = static_cast<int>(enabled);
     if (flags >= 0) g_cl.flags = static_cast<int>(flags);
     if (max_m >= 0) g_cl.max_m = static_cast<int>(max_m);
-    if (world_size == 2 || world_size == 4 || world_size == 8) cluster_prepare(static_cast<int>(world_size));
+    if (world_size == 2 || world_size == 4 || world_size == 8 || world_size == 16) cluster_prepare(static_cast<int>(world_size));
     return {g_cl.enabled, g_cl.flags, g_cl.max_m, g_cl.max_active};
 }
 
@@ -396,6 +454,32 @@ void init_mnnvl8_ring(int64_t ring_id, int64_t rank, int64_t max_m, const std::v
     TORCH_CHECK(err == cudaSuccess, "init_mnnvl8_ring sync failed: ", cudaGetErrorString(err));
 }
 
+// TP16 has no unicast mode. The owning Python tensor outlives all graphs.
+// Unicast access is needed only for our own ring, so peer8[] stays unused.
+int64_t mnnvl16_ring_bytes(int64_t rows) {
+    TORCH_CHECK(rows >= 1 && rows <= 8, "invalid multicast row capacity");
+    return 4 * 16 * rows * oneshot_ar_mhc::kRowVecs * static_cast<int64_t>(sizeof(uint4));
+}
+
+void init_mnnvl16_ring(int64_t ring_id, int64_t rank, int64_t rows, int64_t local, int64_t mc) {
+    const int64_t nbytes = mnnvl16_ring_bytes(rows);
+    TORCH_CHECK(ring_id >= 0 && ring_id < 4 && rank >= 0 && rank < 16, "invalid multicast ring or rank");
+    TORCH_CHECK(local && mc && !(local & 15) && !(mc & 15), "need aligned multicast and local mappings");
+    IpcRingState& st = g_rings[ring_id];
+    TORCH_CHECK(st.world_size == 0, "ring already in use");
+    st.rank = static_cast<int>(rank);
+    st.world_size = 16;
+    st.max_m = static_cast<int>(rows);
+    st.my_buf = reinterpret_cast<uint4*>(static_cast<uintptr_t>(local));
+    st.mc_buf = reinterpret_cast<uint4*>(static_cast<uintptr_t>(mc));
+    st.lane_stride_u4 = rows * oneshot_ar_mhc::kRowVecs;
+    st.slot_stride_u4 = 16 * st.lane_stride_u4;
+    const int n = static_cast<int>(nbytes / sizeof(uint32_t));
+    fill_sentinel_u32_kernel<<<(n+255)/256, 256>>>(reinterpret_cast<uint32_t*>(st.my_buf), n);
+    const cudaError_t e = cudaDeviceSynchronize();
+    TORCH_CHECK(e == cudaSuccess, "16-rank ring initialization failed: ", cudaGetErrorString(e));
+}
+
 void oneshot_ar_mhc_run(
     int64_t ring_id,
     const torch::Tensor& x_local,
@@ -424,7 +508,7 @@ void oneshot_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8 || st.world_size == 16, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
@@ -492,7 +576,7 @@ void oneshot_deferred_moe_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8 || st.world_size == 16, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
 
@@ -571,7 +655,7 @@ void oneshot_deferred_fp32_ar_mhc_run(
     if (M == 0) { g_next_comb_flags = 0; return; }
 
     const IpcRingState& st = g_rings[ring_id];
-    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8, "ring not initialized");
+    TORCH_CHECK(st.world_size == 2 || st.world_size == 4 || st.world_size == 8 || st.world_size == 16, "ring not initialized");
     TORCH_CHECK(M <= st.max_m && M <= 32, "M exceeds max_m or 32");
     TORCH_CHECK(moe_fp32.scalar_type() == torch::kFloat32, "moe_fp32 must be fp32");
     TORCH_CHECK(deadline_ns > 0, "deadline_ns must be > 0");
@@ -655,6 +739,10 @@ void oneshot_ar_rmsnorm_run(
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("kda_mcast16_ready", &kda_mcast16_ready);
+    m.def("arm_kda_mcast16", &arm_kda_mcast16, "Prepare one persistent KDA exchange");
+    m.def("mnnvl16_ring_bytes", &mnnvl16_ring_bytes);
+    m.def("init_mnnvl16_ring", &init_mnnvl16_ring);
     m.def("alloc_ipc_ring_buf", &alloc_ipc_ring_buf, "Allocate cudaMalloc IPC ring buffer and return handle");
     m.def("init_ipc_ring", &init_ipc_ring, "Initialize P2P rotating-sentinel IPC ring");
     m.def("oneshot_ar_mhc_run", &oneshot_ar_mhc_run, "Fused 1-shot AR + mHC Boundary");

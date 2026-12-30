@@ -327,10 +327,11 @@ class MegaFp32DeferredFinalize(DeferredFinalize, frozen=True):
 
 def _pick_q_acc(inter: int, m: int) -> int:
     # SM103 q_acc split across intermediate_size_per_partition and token count M:
+    #   TP16 (inter=128): opt-in, same q_acc split as TP8
     #   TP8 (inter=256):  q_acc=1 for M<=8, q_acc=2 for M>=9
     #   TP4 (inter=512):  q_acc=1 for M<=6, q_acc=2 for M>=7
     #   TP2 (inter=1024): q_acc=2 for all M<=16
-    if inter == 256:
+    if inter in (128, 256):
         return 1 if m <= 8 else 2
     if inter == 512:
         return 1 if m <= 6 else 2
@@ -417,7 +418,9 @@ class MegaMoeFlashRuntime:
         # schedule locally unless the operator explicitly kept the barrier.
         # Its 48 distinct picks can span 384 units. At least two clusters
         # keep each scale table within 256 units. At most 64 clusters put
-        # every first-wave transfer in the first eight expert tiles.
+        # every TP4 first-wave transfer in the first eight expert tiles.
+        # TP16 explicitly handles the remaining clusters, including empty ones.
+        self.early_tp16 = _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
         scales = "SGLANG_NVIDIA_MEGA_MOE_SMEM_EXPERT_SCALES"
         skip = "SGLANG_NVIDIA_MEGA_MOE_SKIP_EXIT_CLUSTER_BARRIER"
         self.early_fc1 = (
@@ -604,7 +607,7 @@ class MegaMoeFlashRuntime:
         # Only H54 guarantees valid distinct IDs on this internal buffer.
         return (
             self.early_fc1
-            and inter == 512
+            and (inter == 512 or (inter == 128 and self.early_tp16 and self.nclusters >= 32))
             and m == 6
             and xpre
             and not self.router_fused_fork_after
@@ -619,7 +622,7 @@ class MegaMoeFlashRuntime:
         logits_bf16_modes: Tuple[bool, ...] = (False, True),
         bias_bf16_modes: Tuple[bool, ...] = (False, True),
     ) -> None:
-        q_accs = (1, 2) if inter in (256, 512) else (2,)
+        q_accs = (1, 2) if inter in (128, 256, 512) else (2,)
         if self.router_fused_requested and self.router_fused is None:
             self._build_router_fused()
         if self._early_fc1_serves(inter, 6, self.xpre):
@@ -629,7 +632,8 @@ class MegaMoeFlashRuntime:
             )
             if not getattr(self, "_early_fc1_logged", False):
                 logger.info(
-                    "H54 early FC1 enabled for TP4 M=6 (%d clusters, h127=%d)",
+                    "H54 early FC1 enabled for TP%d M=6 (%d clusters, h127=%d)",
+                    2048 // inter,
                     self.nclusters,
                     self.early_fc1_h127,
                 )
@@ -740,7 +744,9 @@ class MegaMoeFlashRuntime:
             and f.serves(gate, hidden_states)
         )
 
-    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
+    def launch_router_fused(
+        self, gate, hidden_states, routing_bias, routed_scaling_factor, shared_experts=None
+    ) -> None:
         """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
         self.router_fused(
             hidden_states,
@@ -751,6 +757,7 @@ class MegaMoeFlashRuntime:
             self.wts_buf,
             None,
             torch.cuda.current_stream(hidden_states.device).cuda_stream,
+            shared_experts=shared_experts,
         )
         if _H54_CHECK:
             if getattr(self, "_h54_dev_check", None) is None:
@@ -772,6 +779,7 @@ class MegaMoeFlashRuntime:
         topk_ids: Optional[torch.Tensor] = None,
         topk_weights: Optional[torch.Tensor] = None,
         fused_gate=None,
+        shared_experts=None,
     ) -> torch.Tensor:
         import cuda.bindings.driver as cuda
         from cutlass import Float32, Int32, Int64
@@ -838,13 +846,20 @@ class MegaMoeFlashRuntime:
             # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
             if fused_gate is not True:
                 self.launch_router_fused(
-                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
+                    fused_gate, hidden_states, routing_bias, routed_scaling_factor,
+                    shared_experts=shared_experts if inter == 128 else None,
                 )
             xp = self.xpre and fq and fp
+            early_fc1 = self._early_fc1_serves(inter, m, xp)
             eng = self._get_engine(
                 inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
-                early_fc1=self._early_fc1_serves(inter, m, xp),
+                early_fc1=early_fc1,
             )
+            if early_fc1 and not getattr(self, "_h54_m6_dispatch_logged", False):
+                logger.info("H54 TP%d M6 expert dispatch %s (%d clusters, h127=%d)",
+                            2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "i128_slotsdense",
+                            self.nclusters, self.early_fc1_h127)
+                self._h54_m6_dispatch_logged = True
             if self.union_stats is not None:
                 self.union_stats.record(self.ids_buf, m)
             if self.union_dump is not None:
@@ -1019,7 +1034,8 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
             f"got {padded_h!r}"
         )
     inter = int(getattr(layer, "intermediate_size_per_partition", 0) or 0)
-    if inter not in (256, 512, 1024):
+    allow_i128 = inter == 128 and _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
+    if not allow_i128 and inter not in (256, 512, 1024):
         raise ValueError(
             f"Nvfp4MoeSmallM_Flash requires intermediate_size_per_partition in "
             f"(256, 512, 1024), got {inter}"

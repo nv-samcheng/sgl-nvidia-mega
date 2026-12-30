@@ -11,6 +11,7 @@ Hard precision and numerical invariants enforced by this spec:
 from __future__ import annotations
 
 import importlib.util
+import os
 
 from sglang.kernels.plugin_kernels.nvidia.spec import (
     Feature,
@@ -75,6 +76,9 @@ SGLANG_READS = {
 
 API_VERSION = 4
 TP_SIZES = frozenset({2, 4, 8})
+# The NextN draft inherits this set. Keep TP16 experimental and off by default.
+if os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_TP16", "0").strip() == "1":
+    TP_SIZES = TP_SIZES | {16}
 ISAS = frozenset({"sm_103"})
 
 SERVER_ARGS = {
