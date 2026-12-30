@@ -606,9 +606,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   // runs under the boundary), and the rest stream. ctl[2] counts modulo gridDim.x, so it needs no reset.
   __shared__ int s_ticket;
 #ifdef EXITF
-#ifdef DYNT
-#error "EXITF drops the exit-time reset of the DYNT claim counter ctl[3]"
-#endif
   // H129 EXITF: thread 0 reads the generation, then takes its ticket with an acq_rel RMW (the read is ordered before
   // it). The CTA that takes the last ticket (gridDim.x - 1) therefore knows that every CTA of this launch has read the
   // generation, and bumps it right away; nothing else in the launch reads ctl[0] again. This replaces the exit-time
@@ -682,15 +679,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     u64* obar = xbar + NKC;
     float* ps = (float*)(obar + 2);                             // [16][8] tile sums for the epilogue
     const int nto = bid < MT ? (MT - bid + NS - 1) / NS : 0;
-#ifdef DYNT
-    // qkvbfg tiles are claimed from ctl[3] (in tile_of priority order) by the producer, so the CTAs resident first
-    // take more of them; tq[jt & 7] = (jt << 16) | tile, tile 0xffff ends the tile phase (an empty ring slot).
-    volatile int* tq = (volatile int*)(ps + 16 * 8);
-    const int ntl = 0x7fffffff;
-#else
     const int ntl = (NTILE - bid + NS - 1) / NS;
     const int my = ntl * NKC, tot = my + nto * NKO;
-#endif
 #ifndef PAR_INIT
     if (tid == 0) {
       for (int b = 0; b < STAGES; ++b) {
@@ -699,9 +689,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       }
       for (int kc = 0; kc < NKC; ++kc) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(xbar + kc)) : "memory");
       asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(smem_u32(obar)) : "memory");
-#ifdef DYNT
-      for (int i = 0; i < 8; ++i) tq[i] = -1;
-#endif
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
@@ -709,60 +696,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
     if (warp == 8) {
       // ---- producer: lanes 0..15 each copy one 2 KB row of a 16 x 1024 sub-item ----
-#ifdef DYNT
-      int jt = 0, kc = 0, tcur = 0, jo = 0;
-      bool xdone = false, tiles = true;
-      for (int j = 0;; ++j) {
-        const int b = j % STAGES;
-        if (!tiles && jo >= nto * NKO) break;
-        if (j >= STAGES) wait_parity(smem_u32(empty + b), (u32)(((j / STAGES) - 1) & 1));
-        const u32 fb = smem_u32(full + b);
-        if (tiles && kc == 0) {
-          int o = 0;
-          if (lane == 0) o = atomicAdd(ctl + 3, 1);
-          o = __shfl_sync(0xffffffffu, o, 0);
-          if (o >= NTILE) {
-            tiles = false;
-            if (jt > 0 && !xdone) {  // fewer sub-items than STAGES: X was not requested yet
-              xdone = true;
-              asm volatile("griddepcontrol.wait;" ::: "memory");
-              if (lane < NKC) {
-                const u32 xb = smem_u32(xbar + lane);
-                asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(xb), "r"((u32)(TT * KC * 2)) : "memory");
-                for (int r = 0; r < TT; ++r)
-                  asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                               :: "r"(smem_u32(xs + r * XRS + lane * KC)), "l"((u64)(a.X + (u64)r * HID + lane * KC)), "r"((u32)(KC * 2)), "r"(xb) : "memory");
-              }
-            }
-            if (lane == 0) { tq[jt & 7] = (jt << 16) | 0xffff; asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(fb) : "memory"); }
-            __syncwarp();
-            continue;
-          }
-          tcur = tile_of(o);
-          if (lane == 0) tq[jt & 7] = (jt << 16) | tcur;
-        }
-        const u16* src;
-        if (tiles) src = a.W + (u64)SRC_ROW(tcur * 16 + lane) * HID + kc * KC;
-        else { const int task = bid + (jo / NKO) * NS; src = a.Wo + (u64)(task * 16 + lane) * DD + (jo % NKO) * KC; ++jo; }
-        if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * KC * 2)) : "memory");
-        __syncwarp();
-        if (lane < 16)
-          asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                       :: "r"(smem_u32(smem + b * STB + lane * ROWB)), "l"((u64)src), "r"((u32)(KC * 2)), "r"(fb) : "memory");
-        if (tiles && ++kc == NKC) { kc = 0; ++jt; }
-        if (!xdone && tiles && j == STAGES - 1) {
-          xdone = true;
-          asm volatile("griddepcontrol.wait;" ::: "memory");
-          if (lane < NKC) {
-            const u32 xb = smem_u32(xbar + lane);
-            asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(xb), "r"((u32)(TT * KC * 2)) : "memory");
-            for (int r = 0; r < TT; ++r)
-              asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
-                           :: "r"(smem_u32(xs + r * XRS + lane * KC)), "l"((u64)(a.X + (u64)r * HID + lane * KC)), "r"((u32)(KC * 2)), "r"(xb) : "memory");
-          }
-        }
-      }
-#else
       for (int j = 0; j < tot; ++j) {
         const int b = j % STAGES;
         if (j >= STAGES) wait_parity(smem_u32(empty + b), (u32)(((j / STAGES) - 1) & 1));
@@ -788,7 +721,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         }
 #endif
       }
-#endif
       return;
     }
     // padded request (slot < 0): rings / conv windows untouched, output 0 (as the served kernel)
@@ -875,14 +807,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       READ_ROWS();
       const bool padded = slot < 0 || srow < 0 || rrow < 0;
       for (int jt = 0; jt < ntl; ++jt) {
-#ifdef DYNT
-        int e;
-        do { e = tq[jt & 7]; } while ((e >> 16) != jt);
-        if ((e & 0xffff) == 0xffff) break;
-        const int t = e & 0xffff;
-#else
         const int t = tile_of(bid + jt * NS);
-#endif
         float cw[4], chs[3];
         EPI_CONST(t, cw, chs);
         if (jt & 1) asm volatile("bar.sync 5, 288;" ::: "memory"); else asm volatile("bar.sync 3, 288;" ::: "memory");
@@ -898,23 +823,14 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           *(float4*)(ps + r * 8 + k0) = make_float4(s4[0], s4[1], s4[2], s4[3]);
         }
         __syncwarp();
-#ifdef DYNT
-        // the tile count is unknown here: free red for tile jt+2 unconditionally (trailing arrivals are unmatched)
-        if (jt & 1) asm volatile("bar.arrive 6, 288;" ::: "memory"); else asm volatile("bar.arrive 4, 288;" ::: "memory");
-#else
         if (jt < ntl - 2) { if (jt & 1) asm volatile("bar.arrive 6, 288;" ::: "memory"); else asm volatile("bar.arrive 4, 288;" ::: "memory"); }
-#endif
         if (lane < 16) {
           const float* sp = ps + lane * 8;
           EPI_ROW(t * 16 + lane, sp, cw, chs);
         }
         __syncwarp();
         if (lane == 0 && jt == 0) TSW(2);
-#ifdef DYNT
-        if (lane == 0) TSW(3);
-#else
         if (lane == 0 && jt == ntl - 1) TSW(3);
-#endif
       }
 #endif
       return;
@@ -932,12 +848,10 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       else { b0[KK][s] = 0u; b1[KK][s] = 0u; } } } while (0)
 #ifndef ASYNCEPI
     float cw[4], chs[3];
-#ifndef DYNT
 #ifdef PARALLEL_EPI
     if (tid < EPI_THREADS)
 #endif
     EPI_CONST(tile_of(bid), cw, chs);
-#endif
 #endif
 #ifndef DUAL_O
     u32 xo0[NKO][8], xo1[NKO][8];
@@ -946,11 +860,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #ifdef DUAL_O
     for (int j = 0; j < my; ++j) {
 #else
-#ifdef DYNT
-    int my = 0x7fffffff, tot = 0x7fffffff, ntl_d = 0, tcur = 0;
-#else
     const int ntl_d = ntl;
-#endif
     for (int j = 0; j < tot; ++j) {
 #endif
       const int b = j % STAGES;
@@ -958,21 +868,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       const u32 abase = smem_u32(smem + b * STB + (lane & 15) * ROWB + (warp * 128 + (lane >> 4) * 8) * 2);
       if (j < my) {
         const int jt = j / NKC, kc = j % NKC;
-#ifdef DYNT
-        if (kc == 0) {
-          const int e = tq[jt & 7];
-          if ((e & 0xffff) == 0xffff) {  // end of the tile phase: an empty slot
-            __syncwarp();
-            if (lane == 0) asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(smem_u32(empty + b)) : "memory");
-            my = j + 1; tot = my + nto * NKO; ntl_d = jt;
-            continue;
-          }
-          tcur = e & 0xffff;
-#ifndef ASYNCEPI
-          if (tid < 16) EPI_CONST(tcur, cw, chs);
-#endif
-        }
-#endif
         if (j == 0) TS(9);
 #ifdef RELEASE_EARLY
         // Retain this weight stage in registers. After all eight warps
@@ -1016,11 +911,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           c[0] = c[1] = c[2] = c[3] = 0.f;
           SYNC();
           if (tid < 128) {
-#ifdef DYNT
-            const int t = tcur;
-#else
             const int t = tile_of(bid + jt * NS);
-#endif
             const int r = tid >> 3, tk = tid & 7;
             float s = 0.f;
 #pragma unroll
@@ -1086,12 +977,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
             if (jt == 0) TS(13);
           }
-#ifndef DYNT
           if (jt + 1 < ntl && tid < EPI_THREADS) EPI_CONST(tile_of(bid + (jt + 1) * NS), cw, chs);
           if (jt == ntl - 1) TS(3);
-#else
-          TS(3);
-#endif
           if (jt == 0) TS(2);
 #endif
         }
@@ -1236,18 +1123,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
 #pragma unroll
     for (int e = 0; e < 4; ++e) nw[e] = __ldg(a.normw + lane + 32 * e);
-#ifdef SL2PF
-    {
-      // H90: L2 prefetch of this CTA's committed state rows before the dependency wait. The slot read here may be
-      // stale (written by an earlier kernel of this step): a prefetch only moves lines into L2, so a wrong slot only
-      // wastes it; the state itself is read after the wait as before.
-      const int slot_pf = *(volatile const int*)a.slots;
-      if (slot_pf >= 0) {
-        const char* base = (const char*)(a.state + (u64)slot_pf * a.st_slot + (u64)h0 * DV * DK);
-        for (int i = tid; i < HPC * DV * DK * 4 / 128; i += 256) asm volatile("prefetch.global.L2 [%0];" :: "l"(base + (u64)i * 128));
-      }
-    }
-#endif
     TS(1);
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -1501,11 +1376,6 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       const float4* sp = (const float4*)(a.state + (u64)slot * a.st_slot + ((u64)(h0 + hh) * DV + j) * DK);
 #pragma unroll
       for (int i = 0; i < 16; ++i) { float4 v = __ldcg(sp + 2 * i + half); S[hh][4*i] = v.x; S[hh][4*i+1] = v.y; S[hh][4*i+2] = v.z; S[hh][4*i+3] = v.w; }
-#ifdef SEARLY
-      // H90: pin the state loads here (no sinking to the U/O use); emits no instruction, so no wait
-#pragma unroll
-      for (int i = 0; i < 64; ++i) asm volatile("" :: "f"(S[hh][i]));
-#endif
     }
     TS(3);
 #ifdef COALESCED_GATE
@@ -2074,6 +1944,9 @@ def check_h90_flags(heads: int, flags) -> None:
     """H90 options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
     LON (Lamport On, per-warp o_proj start), PAIR (2-CTA cluster per head; needs PB and GOFF). All bit-exact."""
     f = set(flags)
+    removed = {flag.partition("=")[0] for flag in f} & {"DYNT", "SL2PF", "SEARLY"}
+    if removed:
+        raise ValueError(f"unsupported persistent KDA build options: {sorted(removed)}")
     if "ONE_TICKET" in f and (
         "EXITF2" not in f or heads != 16 or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
     ):
