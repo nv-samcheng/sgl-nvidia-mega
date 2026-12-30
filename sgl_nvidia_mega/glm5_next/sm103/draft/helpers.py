@@ -287,15 +287,11 @@ class RowParallelEhProjModule(torch.nn.Module):
 
 
 # H83: the TP8 eh_proj (default: SGLang's replicated nn.Linear, cuBLAS):
-#   SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_ROW_PARALLEL=1  RowParallelEhProjModule at TP8 too (K shard 4096x1024 + a TP8
-#        all-reduce; set EH_FI=1 for FI partials)
 #   SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI=1  keep it replicated (4096x8192 on every rank) but run FlashInfer mm_bf16 (cute-dsl, PDL) under graph
 #        capture at M <= 16: kb-h83 s1 (GB300, cold, graph) M=1 14.21 -> 10.22 us. Same products and FP32
 #        accumulation, BF16 out: accumulation order only, no new collective.
-_EH_TP8 = (
-    "fi"
-    if os.environ.get("SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI", "0").strip() not in ("", "0")
-    else ("row" if os.environ.get("SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_ROW_PARALLEL", "0").strip() not in ("", "0") else "")
+_EH_TP8_FI = (
+    os.environ.get("SGLANG_NVIDIA_MEGA_EH_PROJ_TP8_FI", "0").strip() not in ("", "0")
 )
 
 
@@ -339,7 +335,7 @@ def install_row_parallel_eh_proj(draft_model) -> bool:
     if is_dp_attention_enabled():
         return False
     tp = get_parallel().tp_group
-    if tp.world_size == 8 and _EH_TP8 == "fi":
+    if tp.world_size == 8 and _EH_TP8_FI:
         inner = getattr(draft_model, "model", None)
         eh = getattr(inner, "eh_proj", None)
         if (
@@ -354,7 +350,7 @@ def install_row_parallel_eh_proj(draft_model) -> bool:
             if tp.rank_in_group == 0:
                 logger.info("glm5_next: replicated eh_proj on FlashInfer (TP8, weight=%s)", tuple(eh.weight.shape))
         return False  # still replicated (no row-parallel all-reduce)
-    if tp.world_size not in (2, 4) and not (tp.world_size == 8 and _EH_TP8 == "row"):
+    if tp.world_size not in (2, 4):
         return False
     inner = getattr(draft_model, "model", None)
     eh = getattr(inner, "eh_proj", None)
