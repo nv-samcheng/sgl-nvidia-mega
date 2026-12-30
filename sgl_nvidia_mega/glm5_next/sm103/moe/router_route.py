@@ -84,6 +84,8 @@ def load_router_route(
     gate_warp: bool = False,
     shared_prefetch: bool = False,
 ):
+    if not fast_topk:
+        raise ValueError("The GLM-5.3 fused router requires fast_topk=True")
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)
