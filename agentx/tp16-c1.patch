@@ -1,56 +1,56 @@
 diff --git a/sgl_nvidia_mega/glm5_next/runtime/hooks.py b/sgl_nvidia_mega/glm5_next/runtime/hooks.py
-index 70150af258e6967f0cd0404919f9e840f6cc0ee7..1619072e4e500d5374ad9dd11c85dfe93575ce4d 100644
+index 1f6ee12147ec14e2cbd3fecaa77d8ac67e9dceb1..9e0d74428714ea72e20b0f5d21749b03fb0d1ea1 100644
 --- a/sgl_nvidia_mega/glm5_next/runtime/hooks.py
 +++ b/sgl_nvidia_mega/glm5_next/runtime/hooks.py
-@@ -1176 +1176 @@ def _decoder_layer_handback_reason(
+@@ -870 +870 @@ def _decoder_layer_handback_reason(
 -class _Mcast8:
 +class _Mcast16:
-@@ -1182 +1182 @@ class _Mcast8:
+@@ -876 +876 @@ class _Mcast8:
 -_MCAST8 = ContextVar("_MCAST8", default=None)
 +_MCAST16 = ContextVar("_MCAST16", default=None)
-@@ -1185,2 +1185,2 @@ _MCAST8 = ContextVar("_MCAST8", default=None)
+@@ -879,2 +879,2 @@ _MCAST8 = ContextVar("_MCAST8", default=None)
 -def _mcast8_context(layer, rt, rows, batch):
 -    if rows != 6 or rt.tp_size != 8 or not rt.tp8_cluster or not rt.use_pdl:
 +def _mcast16_context(layer, rt, rows, batch):
 +    if rows != 6 or rt.tp_size != 16 or rt.max_m < 6 or not rt.use_pdl:
-@@ -1189 +1189 @@ def _mcast8_context(layer, rt, rows, batch):
+@@ -883 +883 @@ def _mcast8_context(layer, rt, rows, batch):
 -    if kp is None or not kp.mcast8_ready or not batch.forward_mode.is_target_verify():
 +    if kp is None or not kp.mcast16_ready or not batch.forward_mode.is_target_verify():
-@@ -1195 +1195 @@ def _mcast8_context(layer, rt, rows, batch):
+@@ -889 +889 @@ def _mcast8_context(layer, rt, rows, batch):
 -    if get_parallel().attn_cp_size != 1 or not rt.ext_cl.kda_mcast8_ready(rt.ring_cl):
 +    if get_parallel().attn_cp_size != 1 or not rt.ext.kda_mcast16_ready(rt.ring_id):
-@@ -1197 +1197 @@ def _mcast8_context(layer, rt, rows, batch):
+@@ -891 +891 @@ def _mcast8_context(layer, rt, rows, batch):
 -    return _Mcast8(layer.self_attn, rt)
 +    return _Mcast16(layer.self_attn, rt)
-@@ -1200 +1200 @@ def _mcast8_context(layer, rt, rows, batch):
+@@ -894 +894 @@ def _mcast8_context(layer, rt, rows, batch):
 -def _mcast8_forward(link, kp, x, ops):
 +def _mcast16_forward(link, kp, x, ops):
-@@ -1204,2 +1204,2 @@ def _mcast8_forward(link, kp, x, ops):
+@@ -898,2 +898,2 @@ def _mcast8_forward(link, kp, x, ops):
 -    handoff = (rt.ext_cl, rt.ring_cl, rt.row_steps_cl)
 -    link.output = kp.run(x, **ops, mcast8=handoff)
 +    handoff = (rt.ext, rt.ring_id, rt.row_steps)
 +    link.output = kp.run(x, **ops, mcast16=handoff)
-@@ -1333,2 +1333,2 @@ def _around_glm5_next_decoder_layer_forward(
+@@ -1024,2 +1024,2 @@ def _around_glm5_next_decoder_layer_forward(
 -    link = _mcast8_context(self, rt, num_rows, forward_batch)
 -    token = _MCAST8.set(link)
 +    link = _mcast16_context(self, rt, num_rows, forward_batch)
 +    token = _MCAST16.set(link)
-@@ -1345 +1345 @@ def _around_glm5_next_decoder_layer_forward(
+@@ -1036 +1036 @@ def _around_glm5_next_decoder_layer_forward(
 -        _MCAST8.reset(token)
 +        _MCAST16.reset(token)
-@@ -1351 +1351 @@ def _around_glm5_next_decoder_layer_forward(
+@@ -1042 +1042 @@ def _around_glm5_next_decoder_layer_forward(
 -        raise RuntimeError("TP8 KDA output reordered before multicast consumer")
 +        raise RuntimeError("TP16 KDA output reordered before multicast consumer")
-@@ -1636,0 +1637,3 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
+@@ -1294,0 +1295,3 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
 +    # TP16 builds the four-head persistent kernel only at verify width six.
 +    if reason is None and kp.heads == 4 and int(x.shape[0]) != 6:
 +        reason = "persist:four_heads_require_six_rows"
-@@ -1655 +1658 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
--        link = _MCAST8.get()
-+        link = _MCAST16.get()
-@@ -1657 +1660 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
--            y = _mcast8_forward(link, kp, x, ops)
-+            y = _mcast16_forward(link, kp, x, ops)
+@@ -1302 +1305 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
+-    link = _MCAST8.get()
++    link = _MCAST16.get()
+@@ -1304 +1307 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
+-        y = _mcast8_forward(link, kp, x, ops)
++        y = _mcast16_forward(link, kp, x, ops)
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/draft/head16.cu b/sgl_nvidia_mega/glm5_next/sm103/draft/head16.cu
 new file mode 100644
 index 0000000000000000000000000000000000000000..9a3bd580816ee635c531ca6bcc095e2222f8c004
@@ -479,7 +479,7 @@ index e9011d11b8e7040bce8af027628b604af1d6d88b..00000000000000000000000000000000
 -            torch.cuda.current_stream(self.device).cuda_stream,
 -        )
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py b/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
-index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321bea41baa2 100644
+index 1a800d6656e33daf3ded48c03cf58e0aa027002c..ea4dacf4c5719007fef0dffbdc1c4ffb6f527b58 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
 @@ -7 +7 @@ One launch replaces the served verify chain of a KDA layer
@@ -488,19 +488,19 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 @@ -70 +70 @@ typedef unsigned short u16;
 -#if (NH == 8 || NH == 16) && defined(ONE_TICKET) && defined(EXITF2) && !defined(PAIR) && !defined(LON) && !defined(NOTICKET)
 +#if (NH == 4 || NH == 8 || NH == 16) && defined(ONE_TICKET) && defined(EXITF2) && !defined(PAIR) && !defined(LON) && !defined(NOTICKET)
-@@ -76,0 +77,2 @@ typedef unsigned short u16;
+@@ -74,0 +75,2 @@ typedef unsigned short u16;
 +#elif NH == 4
 +#define NCORE 4
-@@ -97,0 +100,6 @@ typedef unsigned short u16;
+@@ -89,0 +92,6 @@ typedef unsigned short u16;
 +#if NH == 4
 +#if !defined(HEAD_OUT) || !defined(DUAL_O_PRELOAD) || TT != 6 || !defined(NCTA) || NCTA < 132 || NCTA > 260
 +#error "Four-head KDA requires the M6 fused static schedule"
 +#endif
 +#define NKO 1
 +#else
-@@ -98,0 +107 @@ typedef unsigned short u16;
+@@ -90,0 +99 @@ typedef unsigned short u16;
 +#endif
-@@ -111 +120,9 @@ typedef unsigned short u16;
+@@ -103 +112,9 @@ typedef unsigned short u16;
 -#define NTILE ((NQKV + 15) / 16)
 +#define NINPUT ((NQKV + 15) / 16)
 +#if NH == 4
@@ -511,42 +511,42 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 +#else
 +#define NTILE NINPUT
 +#endif
-@@ -128 +145 @@ typedef unsigned short u16;
+@@ -120 +137 @@ typedef unsigned short u16;
 -#if (NH != 8 && NH != 16) || TT != 6 || STAGES != 4 || defined(DYNT) || defined(ASYNCEPI) || defined(PAIR) || defined(LON)
 +#if (NH != 4 && NH != 8 && NH != 16) || TT != 6 || STAGES != 4 || defined(DYNT) || defined(ASYNCEPI) || defined(PAIR) || defined(LON)
-@@ -208,3 +224,0 @@ static __device__ __forceinline__ u32 tagw(const float4 v, u32 z0) {
+@@ -200,3 +216,0 @@ static __device__ __forceinline__ u32 tagw(const float4 v, u32 z0) {
 -#if defined(VBG) && (!defined(HEAD_OUT) || !defined(PB) || !defined(GOFF) || !defined(FAST_POLL) || VBG != 1)
 -#error "VBG requires the fused six-row gate and tagged projection schedule"
 -#endif
-@@ -263 +277 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
+@@ -255 +269 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
 -#if NH != 8 || TT != 6 || !defined(PAR_INIT) || !defined(GOFF) || !defined(SINGLE_TICKET)
 +#if NH != 4 || TT != 6 || !defined(PAR_INIT) || !defined(GOFF) || !defined(SINGLE_TICKET)
-@@ -301 +315 @@ static __device__ __forceinline__ u32 ldr_u32(const u32* p) {
+@@ -290 +304 @@ static __device__ __forceinline__ float4 ldr4(const float* p) {
 -#if TT != 6 || (NH != 8 && NH != 16) || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
 +#if TT != 6 || (NH != 4 && NH != 8 && NH != 16) || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
-@@ -363,2 +377,3 @@ static __device__ __forceinline__ int tile_of(int o) {
+@@ -335,2 +349,3 @@ static __device__ __forceinline__ int tile_of(int o) {
 -  if (o < NTILE - T_BETA) return T_BETA + o;
 -  o -= NTILE - T_BETA;
 +  if (o >= NINPUT) return NINPUT;
 +  if (o < NINPUT - T_BETA) return T_BETA + o;
 +  o -= NINPUT - T_BETA;
-@@ -409,3 +424,3 @@ struct Args {
+@@ -381,3 +396,3 @@ struct Args {
 -#if defined(MCAST8)
 -#if TT != 6 || NH != 8 || !defined(HEAD_OUT) || !defined(ONE_TICKET)
 -#error "TP8 multicast requires the 6-row persistent packet kernel"
 +#if defined(MCAST16)
 +#if TT != 6 || NH != 4 || !defined(HEAD_OUT) || !defined(ONE_TICKET)
 +#error "TP16 multicast requires the 6-row persistent packet kernel"
-@@ -442 +457 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
+@@ -414 +429 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 -  static_assert(TT == 6 && (NH == 8 || NH == 16) && HPC == 1);
 +  static_assert(TT == 6 && (NH == 4 || NH == 8 || NH == 16) && HPC == 1);
-@@ -509,3 +524,2 @@ static __device__ __forceinline__ void project_tail(
+@@ -481,3 +496,2 @@ static __device__ __forceinline__ void project_tail(
 -  const u32 base = smem_u32(smem + (lane & 15) * ROWB + (warp * 128 + (lane >> 4) * 8) * 2);
 -  const u32 par = (u32)(ntl & 1);
 -#if defined(MCAST8)
 +  float c0[4] = {}, c1[4] = {};
 +#if defined(MCAST16)
-@@ -518,0 +533,7 @@ static __device__ __forceinline__ void project_tail(
+@@ -490,0 +505,7 @@ static __device__ __forceinline__ void project_tail(
 +#if NH == 4
 +  // W_o and On each have four complete 128-channel slices. The other
 +  // four warps post zero partials and join the same CTA reduction.
@@ -554,43 +554,43 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 +#endif
 +  const u32 base = smem_u32(smem + (lane & 15) * ROWB + (warp * 128 + (lane >> 4) * 8) * 2);
 +  const u32 par = (u32)(ntl & 1);
-@@ -538 +559 @@ static __device__ __forceinline__ void project_tail(
+@@ -510 +531 @@ static __device__ __forceinline__ void project_tail(
 -  float c0[4] = {}, c1[4] = {};
 +
-@@ -594,0 +616,3 @@ static __device__ __forceinline__ void project_tail(
+@@ -566,0 +588,3 @@ static __device__ __forceinline__ void project_tail(
 +#if NH == 4
 +  }
 +#endif
-@@ -602 +626 @@ static __device__ __forceinline__ void project_tail(
+@@ -574 +598 @@ static __device__ __forceinline__ void project_tail(
 -  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && (NH == 8 || NH == 16));
 +  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && (NH == 4 || NH == 8 || NH == 16));
-@@ -621,2 +645,2 @@ static __device__ __forceinline__ void project_tail(
+@@ -593,2 +617,2 @@ static __device__ __forceinline__ void project_tail(
 -    for (int w = 0; w < 8; ++w) sum += out[src + w * 128];
 -#if defined(MCAST8)
 +    for (int w = 0; w < (NH == 4 ? 4 : 8); ++w) sum += out[src + w * 128];
 +#if defined(MCAST16)
-@@ -844,0 +869 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -729,0 +754 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 +        const int cols = NH == 4 && j >= my ? DD : KC;
-@@ -846 +871 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -731 +756 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -        if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * KC * 2)) : "memory");
 +        if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * cols * 2)) : "memory");
-@@ -850 +875 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -735 +760 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -                       :: "r"(smem_u32(smem + b * STB + lane * ROWB)), "l"((u64)src), "r"((u32)(KC * 2)), "r"(fb) : "memory");
 +                       :: "r"(smem_u32(smem + b * STB + lane * ROWB)), "l"((u64)src), "r"((u32)(cols * 2)), "r"(fb) : "memory");
-@@ -912 +937 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -796 +821 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#if (NH != 8 && NH != 16) || TT != 6 || defined(DYNT) || defined(ASYNCEPI)
 +#if (NH != 4 && NH != 8 && NH != 16) || TT != 6 || defined(DYNT) || defined(ASYNCEPI)
-@@ -1787 +1812 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1341 +1366 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -        static_assert(TT == 6 && (NH == 8 || NH == 16) && NABH == 18);
 +        static_assert(TT == 6 && (NH == 4 || NH == 8 || NH == 16) && NABH == 18);
-@@ -1879,4 +1903,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1433,4 +1457,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef VBG
 -    // Join the gate warps here. This covers S_AB and their V/beta writes.
 -    asm volatile("bar.sync 7, 320;" ::: "memory");
 -#else
-@@ -1884 +1904,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1438 +1458,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#endif
-@@ -1893,8 +1913 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1447,8 +1467 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef VBG
 -      float vv[6], bt[6];
 -#pragma unroll
@@ -600,12 +600,12 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 -      }
 -#elif defined(PB) && TT > 6
 +#if defined(PB) && TT > 6
-@@ -1932 +1945 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1486 +1499 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#if defined(GOFF) && !defined(VBG)
 +#ifdef GOFF
-@@ -1935 +1947,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1489 +1501,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -    // Retire all reads of S_KR before reusing it for the tagged projection.
-@@ -2061,19 +2072,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1610,19 +1621,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef VBG
 -    // Warps 8 and 9 service both halves of V once, in parallel with the
 -    // state products. S_KR is dead until On publication and S_BETA is free.
@@ -625,47 +625,47 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 -      for (int t = 0; t < 6; ++t) S_BETA(0)[t] = comp3(vbr[4 + t / 3], t % 3);
 -    }
 -#endif
-@@ -2105 +2098 @@ def ncore_of(defs, heads: int = 16) -> int:
+@@ -1652 +1645 @@ def ncore_of(defs, heads: int = 16) -> int:
 -    return 8 if heads == 8 else 16
 +    return heads if heads in (4, 8) else 16
-@@ -2119 +2111,0 @@ def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
+@@ -1666 +1658,0 @@ def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
 -        flags = tuple(f for f in flags if not f.startswith("VBG="))
-@@ -2156,0 +2149,3 @@ def default_defs(heads: int) -> tuple:
+@@ -1703,0 +1696,3 @@ def default_defs(heads: int) -> tuple:
 +    if (heads == 4 and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") == "1"
 +            and {"PB", "GOFF", "EXITF2"} <= set(defs)):
 +        defs += _TP4_VERIFY6 + ("ONE_TICKET",) + _PACKET6_SYNC + _O_TRANSPOSE
-@@ -2172,2 +2167,2 @@ def default_defs(heads: int) -> tuple:
+@@ -1719,2 +1714,2 @@ def default_defs(heads: int) -> tuple:
 -    if heads == 8 and "HEAD_OUT" in defs and "ONE_TICKET" in defs:
 -        staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP8")
 +    if heads == 4 and "HEAD_OUT" in defs and "ONE_TICKET" in defs:
 +        staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP16")
-@@ -2178,2 +2172,0 @@ def default_defs(heads: int) -> tuple:
+@@ -1725,2 +1719,0 @@ def default_defs(heads: int) -> tuple:
 -        if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP8_VB") == "1":
 -            defs += ("VBG=1",)
-@@ -2207 +2200 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
+@@ -1754 +1747 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
 -    aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST8": "mc8", "VBG=1": "vb1", "PARALLEL_X": "px"}
 +    aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST16": "mc16"}
-@@ -2226 +2219 @@ def check_h90_flags(heads: int, flags) -> None:
+@@ -1775 +1768 @@ def check_h90_flags(heads: int, flags) -> None:
 -        "EXITF2" not in f or heads not in (8, 16) or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
 +        "EXITF2" not in f or heads not in (4, 8, 16) or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
-@@ -2317 +2310 @@ class KdaPersistLayer:
+@@ -1833 +1826 @@ class KdaPersistLayer:
 -        if H not in SUPPORTED_HEADS:
 +        if H not in SUPPORTED_HEADS and H != 4:
-@@ -2348,0 +2342,4 @@ class KdaPersistLayer:
+@@ -1860,0 +1854,4 @@ class KdaPersistLayer:
 +        if H == 4 and (not 128 <= self.ns <= 256 or
 +                       not set(default_defs(4)) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
 +                       or os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") != "1"):
 +            raise ValueError("four-head KDA requires the opt-in fused M6 schedule and 128..256 stream CTAs")
-@@ -2354 +2351 @@ class KdaPersistLayer:
+@@ -1866 +1863 @@ class KdaPersistLayer:
 -                                  _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET","VBG=1"))
 +                                  _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET",))
-@@ -2377 +2374 @@ class KdaPersistLayer:
+@@ -1885 +1882 @@ class KdaPersistLayer:
 -        self.mcast8_ready = False
 +        self.mcast16_ready = False
-@@ -2392,0 +2390,2 @@ class KdaPersistLayer:
+@@ -1887,0 +1885,2 @@ class KdaPersistLayer:
 +        if self.heads == 4 and int(tokens) != 6:
 +            return
-@@ -2405,5 +2404,6 @@ class KdaPersistLayer:
+@@ -1898,5 +1897,6 @@ class KdaPersistLayer:
 -        if (int(tokens) == 6 and self.heads == 8 and self.ns * 2 >= 256
 -                and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_MCAST8") == "1"
 -                and {"HEAD_OUT", "DUAL_O_PRELOAD", "ONE_TICKET", "PARALLEL_X"} <= set(self.defs)):
@@ -677,13 +677,13 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 +                and {"HEAD_OUT", "DUAL_O_PRELOAD", "ONE_TICKET", "PARALLEL_X", "O_TRANSPOSE_X4"} <= set(self.defs)):
 +            kernel(self.device.index, self.heads, 6, self.defs + ("MCAST16",))
 +            self.mcast16_ready = True
-@@ -2426 +2426 @@ class KdaPersistLayer:
+@@ -1919 +1919 @@ class KdaPersistLayer:
 -        mcast8=None,
 +        mcast16=None,
-@@ -2430,0 +2431,2 @@ class KdaPersistLayer:
+@@ -1923,0 +1924,2 @@ class KdaPersistLayer:
 +        if self.heads == 4 and T != 6:
 +            raise ValueError("four-head persistent KDA requires exactly six verify rows")
-@@ -2436,4 +2438,4 @@ class KdaPersistLayer:
+@@ -1929,4 +1931,4 @@ class KdaPersistLayer:
 -        if mcast8 is not None:
 -            if T != 6 or not self.mcast8_ready or stream is not None:
 -                raise ValueError("MCAST8 requires precompiled TP8 verify and the current stream")
@@ -692,13 +692,13 @@ index 551d0969b1a463f88718126aea25a1ab7844707d..eb8d43ee967dab53ccd261dd218c321b
 +            if T != 6 or not self.mcast16_ready or stream is not None:
 +                raise ValueError("MCAST16 requires precompiled TP16 verify and the current stream")
 +            defs = defs + ("MCAST16",)
-@@ -2451 +2453 @@ class KdaPersistLayer:
+@@ -1944 +1946 @@ class KdaPersistLayer:
 -        if mcast8 is None:
 +        if mcast16 is None:
-@@ -2454 +2456 @@ class KdaPersistLayer:
+@@ -1947 +1949 @@ class KdaPersistLayer:
 -            ext, ring_id, steps = mcast8
 +            ext, ring_id, steps = mcast16
-@@ -2456 +2458 @@ class KdaPersistLayer:
+@@ -1949 +1951 @@ class KdaPersistLayer:
 -            layout = ext.arm_kda_mcast8(ring_id, self.Y, steps)
 +            layout = ext.arm_kda_mcast16(ring_id, self.Y, steps)
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/mhc/api.py b/sgl_nvidia_mega/glm5_next/sm103/mhc/api.py
@@ -861,7 +861,7 @@ index ab55a5a635fac7ec33a8f2ec0d03a43f840a4220..60e05a451ad87a792e2df7c0ab9515c4
 +    m.def("mnnvl16_ring_bytes", &mnnvl16_ring_bytes);
 +    m.def("init_mnnvl16_ring", &init_mnnvl16_ring);
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh b/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
-index 63022a453a3178ad794507e48be45744f4a433f4..41b1d1c8ad9c05b41699e6e51cefae79a749a232 100644
+index d1955691ad1324fef59f08b602ec6b3418afaf15..b75f597eb1762f4e2dadb28db180029e0e7508d8 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
 +++ b/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
 @@ -1683 +1683 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
@@ -994,7 +994,7 @@ index 63022a453a3178ad794507e48be45744f4a433f4..41b1d1c8ad9c05b41699e6e51cefae79
 -        // exact 8-float partial across barrier 5 after consuming ranks 0..3.
 +        // Keep the absolute rank 0..15 FP32 recurrence. Warp 6 passes the
 +        // exact 8-float partial across barrier 5 after consuming ranks 0..7.
-@@ -3532,0 +3614,10 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
+@@ -3480,0 +3562,10 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster(
 +    if (world_size == 16) {
 +        constexpr int required = 518 | (15 << 10);
 +        if ((flags & (required | 1 | 8 | 16 | 32)) != required || !p.mc_buf || !p.my_buf ||
@@ -1005,11 +1005,11 @@ index 63022a453a3178ad794507e48be45744f4a433f4..41b1d1c8ad9c05b41699e6e51cefae79
 +        if (deferred_mode == 2) return launch_cluster_impl<16, 2, false, true, 1, 1, true, 63>(p, stream);
 +        return cudaErrorInvalidValue;
 +    }
-@@ -3665,3 +3755,0 @@ inline cudaError_t set_cluster_attr_w8() {
+@@ -3613,3 +3703,0 @@ inline cudaError_t set_cluster_attr_w8() {
 -        if constexpr (D == 0) {
 -            if ((e = set_cluster_attr<8, 0, false, true, 1, 1, true, 4159>()) != cudaSuccess) return e;
 -        }
-@@ -3671,0 +3760,25 @@ inline cudaError_t set_cluster_attr_w8() {
+@@ -3619,0 +3708,25 @@ inline cudaError_t set_cluster_attr_w8() {
 +template <int D, int Opt=63>
 +inline int prepare_mcast16() {
 +    if (set_cluster_attr<16, D, false, true, 1, 1, true, Opt>() != cudaSuccess) {
@@ -1035,7 +1035,7 @@ index 63022a453a3178ad794507e48be45744f4a433f4..41b1d1c8ad9c05b41699e6e51cefae79
 +    return active;
 +}
 +
-@@ -3672,0 +3786,9 @@ inline int prepare_cluster_path(int world_size) {
+@@ -3620,0 +3734,9 @@ inline int prepare_cluster_path(int world_size) {
 +    if (world_size == 16) {
 +        const int plain = prepare_mcast16<0>();
 +        const int direct = prepare_mcast16<0, 4159>();
@@ -1382,50 +1382,50 @@ index 95c114112134073b701d1fcb381780f4068d4846..21c962f89ee707b1170f50bd8b00638b
 -            raise ValueError("H54 early FC1 requires TP4 or TP8 q_acc=1, two FC1 chunks, XPRE, depth 3 and staged scales")
 +            raise ValueError("H54 early FC1 requires TP4 or TP16 q_acc=1, two FC1 chunks, XPRE, depth 3 and staged scales")
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py b/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
-index 3c94187142b30c0e5a829e006b791ca21a4a6e04..4f4d09c33464b5b9a315edec5f0fb56640cd5acb 100644
+index 6f3ecbd1026de1d9d0961ccfbd50950d71c51a42..4021665c89ee525ce8fcb98338faef7fd4a6a92d 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
-@@ -329,0 +330 @@ def _pick_q_acc(inter: int, m: int) -> int:
+@@ -160,0 +161 @@ def _pick_q_acc(inter: int, m: int) -> int:
 +    #   TP16 (inter=128): opt-in, same q_acc split as TP8
-@@ -333 +334 @@ def _pick_q_acc(inter: int, m: int) -> int:
+@@ -164 +165 @@ def _pick_q_acc(inter: int, m: int) -> int:
 -    if inter == 256:
 +    if inter in (128, 256):
-@@ -421,2 +422,2 @@ class MegaMoeFlashRuntime:
+@@ -260,2 +261,2 @@ class MegaMoeFlashRuntime:
 -        # TP8 explicitly handles the remaining clusters, including empty ones.
 -        self.early_tp8 = _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP8")
 +        # TP16 explicitly handles the remaining clusters, including empty ones.
 +        self.early_tp16 = _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
-@@ -609 +610 @@ class MegaMoeFlashRuntime:
+@@ -441 +442 @@ class MegaMoeFlashRuntime:
 -            and (inter == 512 or (inter == 256 and self.early_tp8))
 +            and (inter == 512 or (inter == 128 and self.early_tp16 and self.nclusters >= 32))
-@@ -624 +625 @@ class MegaMoeFlashRuntime:
+@@ -456 +457 @@ class MegaMoeFlashRuntime:
 -        q_accs = (1, 2) if inter in (256, 512) else (2,)
 +        q_accs = (1, 2) if inter in (128, 256, 512) else (2,)
-@@ -849 +850 @@ class MegaMoeFlashRuntime:
+@@ -665 +666 @@ class MegaMoeFlashRuntime:
 -                    shared_experts=shared_experts if inter == 256 else None,
 +                    shared_experts=shared_experts if inter == 128 else None,
-@@ -859 +860 @@ class MegaMoeFlashRuntime:
+@@ -675 +676 @@ class MegaMoeFlashRuntime:
 -                            2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "row0",
 +                            2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "i128_slotsdense",
-@@ -1036 +1037,2 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
+@@ -842 +843,2 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
 -    if inter not in (256, 512, 1024):
 +    allow_i128 = inter == 128 and _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
 +    if not allow_i128 and inter not in (256, 512, 1024):
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py b/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
-index faac038645a81e0960136ded75ea931f610a9571..13aa4e43cdfdd37bd52ff359b411a3c9146aa7f9 100644
+index 50fde237495110698797293b9101817a8fece1be..34f5751141e3909ca78fb2346ebea17cf46d40f4 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
-@@ -157 +157 @@ def _shared_ptrs(shared, device, m):
+@@ -145 +145 @@ def _shared_ptrs(shared, device, m):
 -    for weight, shape in ((up, (512, 4096)), (down, (4096, 256))):
 +    for weight, shape in ((up, (256, 4096)), (down, (4096, 128))):
-@@ -190 +190 @@ class FusedRouterRoute:
+@@ -178 +178 @@ class FusedRouterRoute:
 -            "SGLANG_NVIDIA_MEGA_VERIFY_GATE_TP8_PREFETCH", ""
 +            "SGLANG_NVIDIA_MEGA_VERIFY_GATE_TP16_PREFETCH", ""
-@@ -244 +244 @@ class FusedRouterRoute:
+@@ -219 +219 @@ class FusedRouterRoute:
 -                logger.info("H54 verification router prefetch active for shared TP8 M6 weights")
 +                logger.info("H54 verification router prefetch active for shared TP16 M6 weights")
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu b/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
-index 3e9cdcd266d4fb4f7e5bbea59da106acdaa2084e..72d097319f5b276236338394a6c440cbfa0a6063 100644
+index b154fd0e23ea6849ee2b9638c46d5db30c3797d5..794077e0707fc41b10aa318acb8e41f1942c18a1 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
 @@ -37,2 +37,2 @@
@@ -1433,13 +1433,13 @@ index 3e9cdcd266d4fb4f7e5bbea59da106acdaa2084e..72d097319f5b276236338394a6c440cb
 -#define RR_SHARED_TILE 128
 +#define RR_SHARED_PREFETCH 3
 +#define RR_SHARED_TILE 65536
-@@ -222 +222 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
+@@ -224 +224 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
 -// A TP8 M6 shared FFN shard is 4 MiB gate/up and 2 MiB down. The
 +// A TP16 M6 shared FFN shard is 2 MiB gate/up and 1 MiB down. The
-@@ -260 +260 @@ __device__ __forceinline__ void WarmShared(
+@@ -262 +262 @@ __device__ __forceinline__ void WarmShared(
 -  WarmProjection<(4u << 20)>(up, cta);
 +  WarmProjection<(2u << 20)>(up, cta);
-@@ -263 +263 @@ __device__ __forceinline__ void WarmShared(
+@@ -265 +265 @@ __device__ __forceinline__ void WarmShared(
 -  WarmProjection<(2u << 20)>(down, cta);
 +  WarmProjection<(1u << 20)>(down, cta);
 diff --git a/sgl_nvidia_mega/glm5_next/spec.py b/sgl_nvidia_mega/glm5_next/spec.py

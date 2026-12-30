@@ -21,7 +21,6 @@ logger = logging.getLogger(__name__)
 
 ENABLED = os.environ.get("SGLANG_NVIDIA_MEGA_DRAFT_EXTEND_FUSED_ROW_SELECT", "0").strip() not in ("", "0")
 _LOGGED = [False]
-_BITS = {1: tl.int8, 2: tl.int16, 4: tl.int32, 8: tl.int64}
 _VIEW = {1: torch.int8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 
 

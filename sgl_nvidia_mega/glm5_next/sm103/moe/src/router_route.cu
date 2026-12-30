@@ -42,6 +42,8 @@
 // reads the lane's head instead of scanning 9; same winners in the same order as top8_rows_288.
 #ifndef RR_FAST_TOPK
 #define RR_FAST_TOPK 1
+#elif !RR_FAST_TOPK
+#error "The GLM-5.3 fused router requires RR_FAST_TOPK=1"
 #endif
 // TP4 verification only. The H54 runtime checks every served shape
 // against the corresponding SGLang tiny_mma + route before graph capture.
@@ -219,15 +221,7 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 #pragma unroll
     for (unsigned int hh = 0; hh < 2; ++hh) LoadWords(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
   }
-#if RR_FAST_TOPK
   const float bvs = warp_id < kPerLane ? __ldg(bias + 32 * warp_id + lane_id) : 0.f;
-#else
-  float bv[kPerLane];
-  if (warp_id == 0) {
-#pragma unroll
-    for (unsigned int j = 0; j < kPerLane; ++j) bv[j] = __ldg(bias + 32 * j + lane_id);
-  }
-#endif
 
   if (threadIdx.x == 0) {
     const unsigned int bar = ToShared(&s_bar);
@@ -349,7 +343,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   }
 
   if (threadIdx.x == 0) RR_STAMP(5);
-#if RR_FAST_TOPK
   if (!owner || warp_id >= kPerLane) return;
   {
     const unsigned int bar = ToShared(&s_bar);
@@ -496,58 +489,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     if (lane == rnd) chosen = winner;
   }
 #endif
-#else
-  if (!owner || warp_id != 0) return;
-  {
-    const unsigned int bar = ToShared(&s_bar);
-    asm volatile(
-        "{\n\t.reg .pred p;\n\t"
-        "WAIT_%=: mbarrier.try_wait.parity.shared::cta.b64 p, [%0], 0;\n\t"
-        "@!p bra WAIT_%=;\n\t}\n" ::"r"(bar)
-        : "memory");
-  }
-  if (lane_id == 0) RR_STAMP(6);
-  const unsigned int n = cta;
-  const unsigned int lane = lane_id;
-  float scores[kPerLane];
-  unsigned int keys[kPerLane];
-#pragma unroll
-  for (unsigned int j = 0; j < kPerLane; ++j) {
-    const unsigned int idx = 32 * j + lane;
-    // tiny_mma cluster sum: s_inbox[0] + ... + s_inbox[7], in rank order
-    float lv = s_in[idx];
-#pragma unroll
-    for (unsigned int r = 1; r < kStockCluster; ++r) lv += s_in[r * kN + idx];
-    if (logits_out != nullptr) logits_out[n * kN + idx] = lv;
-    const float s = RoutingSigmoid(lv);
-    scores[j] = s;
-    keys[j] = RoutingKey(s, bv[j]);
-  }
-
-  // routing.top8_rows_288
-  unsigned int taken = 0;
-  int chosen = 0;
-#pragma unroll 1
-  for (unsigned int rnd = 0; rnd < kTopK; ++rnd) {
-    unsigned int best = 0;
-    int best_j = 0;
-#pragma unroll
-    for (int j = kPerLane - 1; j >= 0; --j) {
-      if ((((taken >> j) & 1u) == 0u) & (keys[j] >= best)) {
-        best = keys[j];
-        best_j = j;
-      }
-    }
-    const bool has = (taken & 0x1FFu) != 0x1FFu;
-    const unsigned int offer = has ? best : 0u;
-    const unsigned int top = __reduce_max_sync(0xFFFFFFFFu, offer);
-    unsigned int candidate = 0xFFFFFFFFu;
-    if (has & (best == top)) candidate = 32u * static_cast<unsigned int>(best_j) + lane;
-    const int winner = static_cast<int>(__reduce_min_sync(0xFFFFFFFFu, candidate));
-    if (lane == static_cast<unsigned int>(winner & 31)) taken |= 1u << static_cast<unsigned int>(winner >> 5);
-    if (lane == rnd) chosen = winner;
-  }
-#endif
 #if RR_FAST_TOPK && RR_VERIFY
   float mine = lane < kTopK ? s_sc[chosen] : 0.f;
 #else
@@ -568,25 +509,4 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     weights_out[n * kTopK + lane] = RoutingWeight(scale, mine, total);
   }
   if (lane_id == 0) RR_STAMP(7);
-}
-
-// H54 measurement only (SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK=1): compare the fused outputs (a) with the stock path's (b) on
-// the device, CUDA-graph safe; counters live in mapped host memory: [0] calls, [1] calls that differ, [2 + m] calls
-// at m rows.
-extern "C" __global__ void glm5_router_route_cmp(const int* __restrict__ ids_a, const float* __restrict__ w_a,
-                                                 const int* __restrict__ ids_b, const float* __restrict__ w_b,
-                                                 unsigned int rows, unsigned int* __restrict__ counters) {
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-  bool bad = false;
-  for (unsigned int i = threadIdx.x; i < rows * kTopK; i += blockDim.x) {
-    bad |= ids_a[i] != ids_b[i];
-    bad |= __float_as_uint(w_a[i]) != __float_as_uint(w_b[i]);
-  }
-  bad = __syncthreads_or(bad);
-  if (threadIdx.x == 0) {
-    atomicAdd_system(counters, 1u);
-    if (bad) atomicAdd_system(counters + 1, 1u);
-    if (rows < 30) atomicAdd_system(counters + 2 + rows, 1u);
-  }
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }

@@ -1,26 +1,26 @@
 diff --git a/sgl_nvidia_mega/glm5_next/runtime/hooks.py b/sgl_nvidia_mega/glm5_next/runtime/hooks.py
-index bbd89a646b495df2f51be994b5e4410182e42a4b..31245a7be596f55123162a72f80d7d4d6759e6a4 100644
+index 61e7096aeea8b5c0a8c20a0794a52b77ef47e949..ee77ffcea8fe13ba7f8a3256b848e3d7a8564c4a 100644
 --- a/sgl_nvidia_mega/glm5_next/runtime/hooks.py
 +++ b/sgl_nvidia_mega/glm5_next/runtime/hooks.py
 @@ -190 +190 @@ logger = logging.getLogger(__name__)
 -_GLM53_DENSE_TP4 = os.getenv("SGLANG_OPT_GLM53_DENSE_TP4", "0") == "1"
 +_GLM53_DENSE_M6 = os.getenv("SGLANG_OPT_GLM53_DENSE_M6", "0") == "1"
-@@ -611 +611 @@ def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
+@@ -411 +411 @@ def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
 -    if _GLM53_DENSE_TP4 and not hasattr(layer.mlp, "experts"):
 +    if _GLM53_DENSE_M6 and not hasattr(layer.mlp, "experts"):
-@@ -729,0 +730 @@ def _launch_mega_moe_fp32(
+@@ -523,0 +524 @@ def _launch_mega_moe_fp32(
 +            shared_experts=getattr(moe_module, "shared_experts", None),
-@@ -1334 +1335 @@ def _around_glm5_next_decoder_layer_forward(
+@@ -1025 +1026 @@ def _around_glm5_next_decoder_layer_forward(
 -            _GLM53_DENSE_TP4 and num_rows in (6, 12, 18, 24, 30) and not hasattr(self.mlp, "experts")
 +            _GLM53_DENSE_M6 and num_rows == 6 and not hasattr(self.mlp, "experts")
-@@ -1341 +1342 @@ def _around_glm5_next_decoder_layer_forward(
+@@ -1032 +1033 @@ def _around_glm5_next_decoder_layer_forward(
 -                _record_invocation("dense_tp4")
 +                _record_invocation("dense_m6")
-@@ -2086,3 +2086,0 @@ def _around_bf16_low_m_autotune(
+@@ -1433,3 +1433,0 @@ def _around_bf16_low_m_autotune(
 -_REPORTED_LM_HEAD_TACTICS: set[int] = set()
 -
 -
-@@ -2093,10 +2090,0 @@ def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
+@@ -1440,10 +1437,0 @@ def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
 -            if (
 -                n == 38720
 -                and k == 4096
@@ -31,24 +31,24 @@ index bbd89a646b495df2f51be994b5e4410182e42a4b..31245a7be596f55123162a72f80d7d4d
 -            ):
 -                _REPORTED_LM_HEAD_TACTICS.add(m)
 -                logger.info("GLM TP4 LM head capture rows=%s TGV=%s", m, tactic)
-@@ -2314 +2302,2 @@ def _around_stage_boundary_finish(
+@@ -1661 +1649,2 @@ def _around_stage_boundary_finish(
 -            # At the TP4 stage boundary partials can arrive as plain tensors.
 +            # Some TP implementations pass a plain attention output to this
 +            # boundary. Use the same paired gather before the deferred sum.
-@@ -2320,3 +2309 @@ def _around_stage_boundary_finish(
+@@ -1667,3 +1656 @@ def _around_stage_boundary_finish(
 -                and (not plain or (
 -                    1 <= sel.numel() <= 5 and part.shape == (6 * sel.numel(), 4096)
 -                ))
 +                and (not plain or (part.shape == (6, 4096) and sel.shape == (1,)))
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/attention/paged_logits_h109.py b/sgl_nvidia_mega/glm5_next/sm103/attention/paged_logits_h109.py
-index e9d8e4c9225651e14fbdb6228f2bf81c4ce0133a..d1128376e4ac42a176bc45cc5d1b4f0b6fd50818 100644
+index 4c80de9267af76e5e2f034f34fac053f216ed7e8..f626a8a09ede6cb0d3b389c34a3cf154ccd4ea52 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/attention/paged_logits_h109.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/attention/paged_logits_h109.py
 @@ -162,2 +162 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
 -        not any(flag.startswith("-DSGL_GLM_VERIFY_BATCH") for flag in extra)
 -        and batch == 1 and q.dim() == 4 and q.shape[2:] == (HEADS, HEAD_DIM) and q.is_contiguous()
 +        batch == 1 and q.dim() == 4 and q.shape[2:] == (HEADS, HEAD_DIM) and q.is_contiguous()
-@@ -199,46 +197,0 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
+@@ -198,46 +196,0 @@ def paged_logits_b1(q: torch.Tensor, k_cache: torch.Tensor, weights: torch.Tenso
 -
 -
 -def paged_logits_batch(q, k_cache, weights, context_lens, block_table, max_context_len, extra):
@@ -241,7 +241,7 @@ index 081b5fc21d95203aa92a23f93db4f9eeddaef2a6..c770a856e9fa5a53d509ed932d15c439
 -    glm_draft_compact(const uint4* __restrict__ packed,
 +    glm_draft_mixed_v8ev1(const uint4* __restrict__ packed,
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/draft/helpers.py b/sgl_nvidia_mega/glm5_next/sm103/draft/helpers.py
-index ee4946dfdf1db8733d09a80bbd573a602b52fe25..d0f68814bdca067df7e37dece03150f7b69b917a 100644
+index c147e5d1461fcd48a8c2d6e81b6e2b9673eccaf3..4f70e436a37438737edade444746c98244d984ac 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/draft/helpers.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/draft/helpers.py
 @@ -166,0 +167,7 @@ class RowParallelEhProjModule(torch.nn.Module):
@@ -383,7 +383,7 @@ index 234daab456672918d0b59cc0930a4aaf90acf60f..9bc395a0d85685ee15dd787388fdd103
 @@ -125 +112,0 @@ class DraftTop1:
 -                *([ctypes.c_int(draft_tokens.stride(0))] if self.max_rows > 1 else []),
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/gemm_plan.py b/sgl_nvidia_mega/glm5_next/sm103/gemm_plan.py
-index f648498231e7320a40127da0cff1b38899dad41f..feccff4efe73809512ee1283f50e7df64139a2d8 100644
+index 1276b5eded188b8cab841cb56510786412978e51..10795f5d35e746e86a1b6d9bc89fd4d9f1e8c9d3 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/gemm_plan.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/gemm_plan.py
 @@ -106,13 +106 @@ PLAN: Tuple[Entry, ...] = (
@@ -1227,22 +1227,22 @@ index 0000000000000000000000000000000000000000..0c9bb44200c8ad9beb303b6515c3f9c9
 +                   cluster=(4, 1, 1) if dict(self.defs).get("XMC", 0) else None)
 +        return out
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py b/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
-index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa466399296b 100644
+index 4096b7623442cdf9f76222db1d48ce310eec3f43..845b5963bb82420570fe08585da72f6525d6b2d3 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/kda/persist.py
-@@ -268 +268 @@ static __device__ __forceinline__ u32 ldr_u32(const u32* p) {
+@@ -257 +257 @@ static __device__ __forceinline__ float4 ldr4(const float* p) {
 -#if defined(ASYNC_F) || defined(ASYNC_G) || defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
 +#if defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
-@@ -427,0 +428,6 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
+@@ -399,0 +400,6 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 +#ifdef O_TRANSPOSE
 +    // One naturally aligned record per channel. The tag has served its
 +    // purpose, and the last two columns feed the unused MMA columns.
 +    const uint4 packet = make_uint4(r[i].x, r[i].y, r[i].z, 0u);
 +    ((uint4*)xs)[h * 128 + c] = packet;
 +#else
-@@ -432,0 +439 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
+@@ -404,0 +411 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 +#endif
-@@ -491,0 +499,10 @@ static __device__ __forceinline__ void project_tail(
+@@ -463,0 +471,10 @@ static __device__ __forceinline__ void project_tail(
 +#ifdef O_TRANSPOSE
 +    // Read row-major [channel,token] records directly into the right
 +    // operand of row.col m16n8k16. Lane 4*t+q receives two channels at
@@ -1253,7 +1253,7 @@ index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa46
 +    u32 right[4];
 +#endif
 +#endif
-@@ -505,0 +523,13 @@ static __device__ __forceinline__ void project_tail(
+@@ -477,0 +495,13 @@ static __device__ __forceinline__ void project_tail(
 +#ifdef O_TRANSPOSE
 +#ifdef O_TRANSPOSE_X4
 +      if (!(s & 1))
@@ -1267,18 +1267,18 @@ index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa46
 +          : "=r"(b0), "=r"(b1) : "r"(head_base + (s * 16 + (lane & 15)) * 16) : "memory");
 +#endif
 +#else
-@@ -510,0 +541 @@ static __device__ __forceinline__ void project_tail(
+@@ -482,0 +513 @@ static __device__ __forceinline__ void project_tail(
 +#endif
-@@ -518,0 +550,6 @@ static __device__ __forceinline__ void project_tail(
+@@ -490,0 +522,6 @@ static __device__ __forceinline__ void project_tail(
 +#ifdef O_TRANSPOSE
 +  // No warp may overwrite a peer's late activation read. Reuse only
 +  // bytes after the [2048,8] packed rows, still inside the X buffer.
 +  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && NH == 16);
 +  float* out = (float*)(xs + 8 * DD);
 +#else
-@@ -519,0 +557 @@ static __device__ __forceinline__ void project_tail(
+@@ -491,0 +529 @@ static __device__ __forceinline__ void project_tail(
 +#endif
-@@ -1186,16 +1223,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -987,16 +1024,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef ASYNC_F
 -    // One group per eight aligned 16-byte copies. Issue the gate
 -    // weights before waiting on state and tagged activation inputs.
@@ -1295,17 +1295,17 @@ index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa46
 -      asm volatile("cp.async.commit_group;" ::: "memory");
 -    }
 -#else
-@@ -1209 +1230,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1010 +1031,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#endif
-@@ -1464,3 +1484,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1028,3 +1048,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef ASYNC_F
 -      asm volatile("cp.async.wait_group 0;" ::: "memory");
 -#endif
-@@ -1569,3 +1586,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1123,3 +1140,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef ASYNC_F
 -    asm volatile("cp.async.wait_group 0;" ::: "memory");
 -#endif
-@@ -1869,16 +1883,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1418,16 +1432,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef ASYNC_G
 -    // One group per eight aligned 16-byte copies. Issue the gate
 -    // weights before waiting on state and tagged activation inputs.
@@ -1322,21 +1322,21 @@ index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa46
 -      asm volatile("cp.async.commit_group;" ::: "memory");
 -    }
 -#else
-@@ -1889 +1887,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1438 +1436,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#endif
-@@ -1893,3 +1890,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
+@@ -1442,3 +1439,0 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 -#ifdef ASYNC_G
 -    asm volatile("cp.async.wait_group 0;" ::: "memory");
 -#endif
-@@ -1995 +1990 @@ def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
+@@ -1542 +1537 @@ def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
 -        flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6)
 +        flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE)
-@@ -2017 +2012,3 @@ _TP4_VERIFY6 = ('PACKED_AB', 'PARALLEL_X', 'COALESCED_GATE', 'PARALLEL_EPI', 'DU
+@@ -1564 +1559,3 @@ _TP4_VERIFY6 = ('PACKED_AB', 'PARALLEL_X', 'COALESCED_GATE', 'PARALLEL_EPI', 'DU
 -_PACKET6 = ('ASYNC_F', 'ASYNC_G', 'F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
 +_PACKET6_SYNC = ('F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
 +
 +_O_TRANSPOSE = ("O_TRANSPOSE", "O_TRANSPOSE_X4")
-@@ -2030,2 +2027,5 @@ def default_defs(heads: int) -> tuple:
+@@ -1577,2 +1574,5 @@ def default_defs(heads: int) -> tuple:
 -        if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_PACKET6") == "1":
 -            defs += _PACKET6
 +        if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_PACKET6_SYNC") == "1":
@@ -1344,7 +1344,7 @@ index 99e0b13636032db03589d5ce8b3d7259f6cb2d74..661263e16f5c1eff065ef62fb222aa46
 +            transpose = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_OUTPUT_LDM")
 +            if transpose in ("2", "4"):
 +                defs += _O_TRANSPOSE[:1 if transpose == "2" else 2]
-@@ -2058 +2058,3 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
+@@ -1605 +1605,3 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
 -    tag = "".join("_" + d.lower() for d in flags)
 +    # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
 +    aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4"}
@@ -1390,7 +1390,7 @@ index 650f9f28e7da834f9867ce6ba5be2ae76d4be4ea..501dcea5bf9579773aa89ed71b3dffe5
 -        }
 -    }
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh b/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
-index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e8c06901b 100644
+index de3b337d572615fbbc97faee32a43f3522761e7c..6448be5027376f77446cd6d8dbdb2f44034abf79 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
 +++ b/sgl_nvidia_mega/glm5_next/sm103/mhc/oneshot_ar_mhc_sm103.cuh
 @@ -414,14 +414 @@ struct OneshotArMhcParams {
@@ -1528,44 +1528,44 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 @@ -1909 +1863 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 -            const float craw = p.prev_comb[static_cast<int64_t>(t) * 16 + (lane & 15)];
 +            const float craw = first_comb;
-@@ -3673 +3627 @@ inline int prepare_cluster_path(int world_size) {
+@@ -3621 +3575 @@ inline int prepare_cluster_path(int world_size) {
 -template <int kWorldSize, int kDeferredMode, int kOpt = 0>
 +template <int kWorldSize, int kDeferredMode>
-@@ -3676,4 +3630 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3624,4 +3578 @@ __device__ __forceinline__ void cluster_ar_row(
 -    __nv_bfloat16 (*smem_r)[kClSlice], float (*smem_part)[32], const float* smem_comb, bool xfirst,
 -    uint32_t recv_r, uint32_t recv_p, uint32_t mbar, uint4 early_x) {
 -    constexpr bool kPush = kOpt >= 2;
 -    constexpr bool kEarly = (kOpt & 4) != 0;
 +    __nv_bfloat16 (*smem_r)[kClSlice], float (*smem_part)[32], const float* smem_comb, bool xfirst = false) {
-@@ -3685,3 +3636 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3633,3 +3584 @@ __device__ __forceinline__ void cluster_ar_row(
 -    if constexpr (kEarly) {
 -        local_u4 = early_x;
 -    } else if constexpr (kDeferredMode == 2) {
 +    if constexpr (kDeferredMode == 2) {
-@@ -3790 +3739 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3738 +3687 @@ __device__ __forceinline__ void cluster_ar_row(
 -    if (!kEarly && xfirst) step = ld_acquire_gpu_u32(p.row_steps + t);
 +    if (xfirst) step = ld_acquire_gpu_u32(p.row_steps + t);
-@@ -3793 +3742 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3741 +3690 @@ __device__ __forceinline__ void cluster_ar_row(
 -    const uint4 send_u4 = kOpt ? tp4_canon(local_u4) : canon_u4(local_u4);
 +    const uint4 send_u4 = canon_u4(local_u4);
-@@ -3795,3 +3744 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3743,3 +3692 @@ __device__ __forceinline__ void cluster_ar_row(
 -    if constexpr (kEarly) {
 -        // Already sent between the PDL wait and the cluster acquire.
 -    } else if constexpr (kWorldSize == 8) {
 +    if constexpr (kWorldSize == 8) {
-@@ -3898,3 +3844,0 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3846,3 +3792,0 @@ __device__ __forceinline__ void cluster_ar_row(
 -    } else if constexpr (kOpt) {
 -        const int64_t off = static_cast<int64_t>(slot) * p.slot_stride_u4 + vec_off;
 -        tp4_poll(acc_x, p.my_buf + off, p.lane_stride_u4, p.deadline_ns);
-@@ -3917,2 +3861 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3865,2 +3809 @@ __device__ __forceinline__ void cluster_ar_row(
 -        if constexpr (kOpt) asm volatile("barrier.cta.sync %0, 64;" :: "r"(fin_bar) : "memory");
 -        else asm volatile("bar.sync %0, 64;" :: "r"(fin_bar) : "memory");
 +        asm volatile("bar.sync %0, 64;" :: "r"(fin_bar) : "memory");
-@@ -3959,3 +3901,0 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3907,3 +3849,0 @@ __device__ __forceinline__ void cluster_ar_row(
 -        if constexpr (kPush) {
 -            st_async_u4(recv_r + ((cr * 4 + c) * 32 + lane) * 16u, out_u, mbar);
 -        }
-@@ -3967,7 +3907 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3915,7 +3855 @@ __device__ __forceinline__ void cluster_ar_row(
 -    if ((lane & 15) == 0) {
 -        if constexpr (kPush) {
 -            st_async_f32(recv_p + ((cr * kClSub + (lane >> 4)) * 32 + 24) * 4u, sq_local, mbar);
@@ -1574,17 +1574,17 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -        }
 -    }
 +    if ((lane & 15) == 0) smem_part[lane >> 4][24] = sq_local;
-@@ -3976 +3910 @@ __device__ __forceinline__ void cluster_ar_row(
+@@ -3924 +3858 @@ __device__ __forceinline__ void cluster_ar_row(
 -template <int kWorldSize, int kSinkhornIters, int kDeferredMode, int kRpc, int kOpt = 0>
 +template <int kWorldSize, int kSinkhornIters, int kDeferredMode, int kRpc>
-@@ -3981,6 +3914,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3929,6 +3862,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    static_assert(!kOpt || kWorldSize == 4);
 -    constexpr bool kPush = kOpt >= 2;
 -    constexpr bool kFull = kOpt >= 3;
 -    constexpr bool kEarly = (kOpt & 4) != 0;
 -    constexpr bool kWide = (kOpt & 8) != 0;
 -    static_assert(!kFull || (kWorldSize == 4 && (kDeferredMode == 0 || kDeferredMode == 2)));
-@@ -4005,20 +3932,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3953,20 +3880,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    // One destination block per valid row in this cluster. The matching
 -    // shared addresses are local to the destination CTA (rank r for row r).
 -    const bool tail_cta = (cr < kRpc) && (kFull || tb + cr < p.M);
@@ -1605,26 +1605,26 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -        cluster_arrive_release();
 -    }
 -
-@@ -4029 +3937,2 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3977 +3885,2 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if (!kEarly || warp >= kRpc) {
 +    #pragma unroll
 +    for (int st = 0; st < 4; ++st) {
-@@ -4031,4 +3940 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3979,4 +3888 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        for (int st = 0; st < 4; ++st) {
 -            #pragma unroll
 -            for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
 -        }
 +        for (int c = 0; c < 6; ++c) w[st][c] = ld_global_nc_f4(fn[c] + st * kHidden + h_base_w + lane * 4);
-@@ -4035,0 +3942 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3983,0 +3890 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 +    const bool tail_cta = (cr < kRpc) && (tb + cr < p.M);
-@@ -4037,5 +3944 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3985,5 +3892 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if (kWide && tail_cta) {
 -        #pragma unroll
 -        for (int jj = 0; jj < 2; ++jj)
 -            nw[jj] = reinterpret_cast<const uint4*>(p.norm_weight)[(tid & 127) + ((tid >> 7) * 2 + jj) * 128];
 -    } else if (tail_cta && tid < 128) {
 +    if (tail_cta && tid < 128) {
-@@ -4049,48 +3951,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -3997,48 +3899,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    // All selected rows are real and use early PDL + XFIRST. No DSMEM
 -    // operations precede cluster_wait_acquire(). The IPC ring stores are
 -    // independent of the shared mbarrier initialization.
@@ -1673,18 +1673,18 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -    if constexpr (kOpt) {
 -        if (tail_cta && tid == 224) step_t = ld_acquire_gpu_u32(p.row_steps + tb + cr);
 -    }
-@@ -4099 +3954 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4047 +3902 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    const bool w_valid = r_w >= 0 && (kFull || (tb + r_w) < p.M);
 +    const bool w_valid = r_w >= 0 && (tb + r_w) < p.M;
-@@ -4103,2 +3958 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4051,2 +3906 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        const float cfin = kOpt ? tp4_sinkhorn<kSinkhornIters>(craw, p.hc_eps)
 -                                : sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
 +        const float cfin = sinkhorn_tail_16lane<kSinkhornIters>(craw, p.hc_eps);
-@@ -4106,2 +3960 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4054,2 +3908 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        if constexpr (kOpt) asm volatile("barrier.cta.arrive %0, 64;" :: "r"(2 + r_w) : "memory");
 -        else asm volatile("bar.arrive %0, 64;" :: "r"(2 + r_w) : "memory");
 +        asm volatile("bar.arrive %0, 64;" :: "r"(2 + r_w) : "memory");
-@@ -4112,7 +3965,3 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4060,7 +3913,3 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        const uint32_t step = xfirst ? pre_step : ld_acquire_gpu_u32(p.row_steps + t);
 -        const uint32_t dest = static_cast<uint32_t>(r_w);
 -        cluster_ar_row<kWorldSize, kDeferredMode, kOpt>(
@@ -1695,10 +1695,10 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 +        const uint32_t step = xfirst ? 0u : ld_acquire_gpu_u32(p.row_steps + t);
 +        cluster_ar_row<kWorldSize, kDeferredMode>(p, t, cr, lane, step, 2 + r_w, smem_r[r_w], smem_part[r_w],
 +                                                  smem_comb[r_w], xfirst);
-@@ -4121 +3970 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4069 +3918 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if constexpr (!kOpt) step_t = tail_cta ? ld_acquire_gpu_u32(p.row_steps + tb + cr) : 0u;
 +    const uint32_t step_t = tail_cta ? ld_acquire_gpu_u32(p.row_steps + tb + cr) : 0u;
-@@ -4124,7 +3972,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4072,7 +3920,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    float direct_scale = 0.0f, direct_bias = 0.0f;
 -    if constexpr (kFull) {
 -        if (tail_cta && warp == 0) {
@@ -1706,10 +1706,10 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -            direct_bias = __ldg(p.hc_base + (lane < 24 ? lane : 0));
 -        }
 -    }
-@@ -4134 +3976 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4082 +3924 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        if (!kFull && tb + rr >= p.M) break;
 +        if (tb + rr >= p.M) break;
-@@ -4157,11 +3999 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4105,11 +3947 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        if constexpr (kPush) {
 -            // The butterfly has already broadcast each channel total.
 -            float pv = acc[0];
@@ -1722,7 +1722,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -            }
 -        } else if (lane == 0) {
 +        if (lane == 0) {
-@@ -4173,11 +4005,3 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4121,11 +3953,3 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if constexpr (kPush) {
 -        if (tail_cta) {
 -            PollDeadline dl;
@@ -1737,19 +1737,19 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 +    // ---- Cluster barrier #1.
 +    cluster_arrive_release();
 +    cluster_wait_acquire();
-@@ -4192,6 +4015,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4140,6 +3963,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    // Every exchange warp has consumed its row counter before publishing
 -    // that row. The next launch waits for this grid before reading counters.
 -    if constexpr (kOpt) {
 -        if (tid == 224) st_relaxed_gpu_u32(p.row_steps + t, step_t + 1u);
 -    }
 -    if constexpr (kPush) cluster_arrive_relaxed();
-@@ -4201 +4018,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4149 +3966,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    float direct_mix = 0.0f;
-@@ -4207 +4024 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4155 +3972 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -            v[sp] = kPush ? recv_p[sp * 32 + ch] : ld_dsmem_f32(mapa_shared_cluster(
 +            v[sp] = ld_dsmem_f32(mapa_shared_cluster(
-@@ -4213,6 +4030,2 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4161,6 +3978,2 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        if constexpr (kFull) {
 -            direct_mix = sum_v;
 -        } else {
@@ -1758,7 +1758,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -        }
 +        smem_mix[lane] = sum_v;
 +        __syncwarp();
-@@ -4220,11 +4033 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4168,11 +3981 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if constexpr (kWide) {
 -        #pragma unroll
 -        for (int jj = 0; jj < 2; ++jj) {
@@ -1771,7 +1771,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -        }
 -    } else if (tid < 128) {
 +    if (tid < 128) {
-@@ -4237,4 +4040,4 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4185,4 +3988,4 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -            r0[j] = kPush ? recv_r[(owner * 4 + 0) * 32 + lane] : ld_dsmem_u4(base + 0 * kClSlice * 2 + loc_b);
 -            r1[j] = kPush ? recv_r[(owner * 4 + 1) * 32 + lane] : ld_dsmem_u4(base + 1 * kClSlice * 2 + loc_b);
 -            r2[j] = kPush ? recv_r[(owner * 4 + 2) * 32 + lane] : ld_dsmem_u4(base + 2 * kClSlice * 2 + loc_b);
@@ -1780,7 +1780,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 +            r1[j] = ld_dsmem_u4(base + 1 * kClSlice * 2 + loc_b);
 +            r2[j] = ld_dsmem_u4(base + 2 * kClSlice * 2 + loc_b);
 +            r3[j] = ld_dsmem_u4(base + 3 * kClSlice * 2 + loc_b);
-@@ -4245,17 +4048 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4193,17 +3996 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -        if constexpr (kFull) {
 -            // Lanes 0..3 produce pre, 4..7 post, 8..23 the raw logits.
 -            // All lanes take the square sum directly from lane 24.
@@ -1799,7 +1799,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -            }
 -        } else if (p.comb_out_raw) {
 +        if (p.comb_out_raw) {
-@@ -4282,85 +4068,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4230,85 +4016,0 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if constexpr (kWide) {
 -        // The post-dot CTA barrier retires every local smem_r read. All
 -        // cross-CTA reads use the disjoint push buffer, so these 4096 bytes
@@ -1885,10 +1885,10 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -            }
 -        }
 -    } else {
-@@ -4393 +4095 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4341 +4043 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    if constexpr (!kPush) cluster_arrive_release();
 +    cluster_arrive_release();
-@@ -4429,4 +4131,4 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4377,4 +4079,4 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -    }
 -    if constexpr (!kOpt) {
 -        __syncthreads();
@@ -1897,13 +1897,13 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 +    if (tid == 0) {
 +        // Every CTA's AR warp for row t read row_steps[t] before cluster barrier #1.
 +        st_release_gpu_u32(p.row_steps + t, step_t + 1u);
-@@ -4438 +4140 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
+@@ -4386 +4088 @@ __global__ __launch_bounds__(kClThreads, 1) void oneshot_ar_mhc_cluster_rpc_kern
 -template <int kWorldSize, int kDeferredMode, int kRpc, int kOpt = 0>
 +template <int kWorldSize, int kDeferredMode, int kRpc>
-@@ -4440 +4142 @@ inline cudaError_t launch_cluster_rpc_impl(const OneshotArMhcParams& p, int flag
+@@ -4388 +4090 @@ inline cudaError_t launch_cluster_rpc_impl(const OneshotArMhcParams& p, int flag
 -    auto kern = oneshot_ar_mhc_cluster_rpc_kernel<kWorldSize, 20, kDeferredMode, kRpc, kOpt>;
 +    auto kern = oneshot_ar_mhc_cluster_rpc_kernel<kWorldSize, 20, kDeferredMode, kRpc>;
-@@ -4474,22 +4175,0 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster_rpc(
+@@ -4422,22 +4123,0 @@ inline cudaError_t launch_oneshot_ar_mhc_cluster_rpc(
 -    if (world_size == 4 && (flags & 514) == 514 && p.hc_eps >= 1.e-6f && p.hc_eps <= 1.e-3f) {
 -        if (((flags >> 20) & 3) == 2) {
 -            if (p.comb_out_raw && p.M == 6 * rpc && (flags & (1 << 17))) {
@@ -1926,7 +1926,7 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -            }
 -        }
 -    }
-@@ -4507,14 +4186,0 @@ inline cudaError_t set_cluster_rpc_attr_wd() {
+@@ -4455,14 +4134,0 @@ inline cudaError_t set_cluster_rpc_attr_wd() {
 -    if constexpr (W == 4 && D != 1) {
 -        if ((e = cudaFuncSetAttribute(oneshot_ar_mhc_cluster_rpc_kernel<4, 20, D, 2, 13>,
 -                                      cudaFuncAttributeNonPortableClusterSizeAllowed, 1)) != cudaSuccess) return e;
@@ -1941,15 +1941,15 @@ index c53fd9de29d4f29d53ed66decf948cf35f89dae6..8ba0d6d9affd03057c8f56baeb3e608e
 -        if ((e = cudaFuncSetAttribute(oneshot_ar_mhc_cluster_rpc_kernel<4, 20, D, 4, 2>,
 -                                      cudaFuncAttributeNonPortableClusterSizeAllowed, 1)) != cudaSuccess) return e;
 -    }
-@@ -4531 +4197 @@ inline cudaError_t set_cluster_rpc_attr_wd() {
+@@ -4479 +4145 @@ inline cudaError_t set_cluster_rpc_attr_wd() {
 -inline int prepare_cluster_rpc_path(int world_size, int flags = 0) {
 +inline int prepare_cluster_rpc_path(int world_size) {
-@@ -4546,3 +4212 @@ inline int prepare_cluster_rpc_path(int world_size, int flags = 0) {
+@@ -4494,3 +4160 @@ inline int prepare_cluster_rpc_path(int world_size, int flags = 0) {
 -    // Include all enabled TP4 specializations in the co-residency check.
 -    const bool extra = (world_size == 4 && ((flags >> 20) & 3) == 2);
 -    for (int which = 0; which < (extra ? 15 : 3); ++which) {
 +    for (int which = 0; which < 3; ++which) {
-@@ -4560,16 +4223,0 @@ inline int prepare_cluster_rpc_path(int world_size, int flags = 0) {
+@@ -4508,16 +4171,0 @@ inline int prepare_cluster_rpc_path(int world_size, int flags = 0) {
 -        if (extra && which >= 3) {
 -            switch (which) {
 -                case 3: kern = oneshot_ar_mhc_cluster_rpc_kernel<4, 20, 0, 2, 2>; break;
@@ -2792,10 +2792,10 @@ index 2e0dee4c956c4dbccc62a409eaad74c61af4ed79..00000000000000000000000000000000
 -                if not torch.equal(a.view(torch.uint8), b.view(torch.uint8)):
 -                    raise ValueError(f"GateQuant12 mismatch in {name}")
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py b/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
-index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f11958d0a0 100644
+index 7fb71db6c2f395f97791f5abbc35b8485d98296f..afd08987270cec08fb4050cc9cfb63b13f6d42ad 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/mega_moe_flash_runtime.py
-@@ -434,12 +433,0 @@ class MegaMoeFlashRuntime:
+@@ -273,12 +272,0 @@ class MegaMoeFlashRuntime:
 -        # At 32 or more clusters, 256 tiles * four groups per tile
 -        # need at most 32 groups or 64 units per cluster.
 -        self.batch_experts = (
@@ -2808,7 +2808,7 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -            and skip not in os.environ
 -            and torch.cuda.get_device_capability(device) == (10, 3)
 -        )
-@@ -464,18 +451,0 @@ class MegaMoeFlashRuntime:
+@@ -300,16 +287,0 @@ class MegaMoeFlashRuntime:
 -        self._quant_route = None
 -        self._gate_quant_12 = None
 -        if (
@@ -2816,8 +2816,6 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -            and self.max_m > MOE_FQ_MAX_M
 -            and not _env_flag("FLASHINFER_NVFP4_4OVER6")
 -            and not _env_flag("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
--            and self.union_stats is None
--            and self.union_dump is None
 -            and torch.cuda.get_device_capability(device) == (10, 3)
 -        ):
 -            from .quant_route import QuantRoute
@@ -2827,27 +2825,24 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -            self._x_fp4 = torch.empty((MAX_ROWS, HIDDEN // 2), dtype=torch.uint8, device=device)
 -            self._x_sf = torch.empty((MAX_ROWS, HIDDEN // 16), dtype=torch.uint8, device=device)
 -            logger.info("SM103 NVFP4 quantization and top-8 routing ready for 9..%d rows", self.max_m)
-@@ -562,6 +531,0 @@ class MegaMoeFlashRuntime:
+@@ -396,6 +367,0 @@ class MegaMoeFlashRuntime:
 -        # Only the prequantized TP4 q_acc=2 key changes. This condition
 -        # is identical during precompile and graph capture.
 -        batch = (
 -            self.batch_experts and inter == 512 and q_acc == 2
 -            and not (early or early_fc1 or fast_pack or fuse_quant or fused_route)
 -        )
-@@ -581 +545 @@ class MegaMoeFlashRuntime:
+@@ -415 +381 @@ class MegaMoeFlashRuntime:
 -            self.early_fc1_h127 if early_fc1 else (40 if batch else int(self.h127)),
 +            self.early_fc1_h127 if early_fc1 else int(self.h127),
-@@ -614 +577,0 @@ class MegaMoeFlashRuntime:
+@@ -448 +413,0 @@ class MegaMoeFlashRuntime:
 -                    batch_experts=batch,
-@@ -747,20 +709,0 @@ class MegaMoeFlashRuntime:
+@@ -577,17 +541,0 @@ class MegaMoeFlashRuntime:
 -        if (
 -            os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_QUANT_12", "").strip() == "1"
 -            and fused.verify
 -            and self._quant_route is not None
 -            and self.max_m >= 12 > max(MOE_FQ_MAX_M, self.fused_route_max_m)
--            and self.union_stats is None
--            and self.union_dump is None
--            and not _H54_CHECK
 -            and not self.router_fused_fork_after
 -        ):
 -            try:
@@ -2860,7 +2855,7 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -            else:
 -                self._gate_quant_12 = gate12
 -                logger.info("GateQuant12 enabled on SM103, bitwise check PASS")
-@@ -797,8 +740 @@ class MegaMoeFlashRuntime:
+@@ -620,8 +568 @@ class MegaMoeFlashRuntime:
 -            and (
 -                f.serves(gate, hidden_states)
 -                or (
@@ -2870,16 +2865,16 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -                )
 -            )
 +            and f.serves(gate, hidden_states)
-@@ -807 +743,3 @@ class MegaMoeFlashRuntime:
+@@ -630 +571,3 @@ class MegaMoeFlashRuntime:
 -    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
 +    def launch_router_fused(
 +        self, gate, hidden_states, routing_bias, routed_scaling_factor, shared_experts=None
 +    ) -> None:
-@@ -817,0 +756 @@ class MegaMoeFlashRuntime:
+@@ -640,0 +584 @@ class MegaMoeFlashRuntime:
 +            shared_experts=shared_experts,
-@@ -838,0 +778 @@ class MegaMoeFlashRuntime:
+@@ -653,0 +598 @@ class MegaMoeFlashRuntime:
 +        shared_experts=None,
-@@ -864,48 +804 @@ class MegaMoeFlashRuntime:
+@@ -679,48 +624 @@ class MegaMoeFlashRuntime:
 -        # H54 selected this branch before the layer metadata was available.
 -        # Hand unsupported layer layouts back to the regular tiny GEMM path.
 -        gate12 = None
@@ -2929,23 +2924,23 @@ index 792c993cead778047d27657c89ab13741beee36c..fd38a37fde0bf87b41aaf76b49d493f1
 -            xs_ptr = Int64(self._x_sf.data_ptr())
 -        elif fq:
 +        if fq:
-@@ -933,5 +826 @@ class MegaMoeFlashRuntime:
+@@ -748,5 +646 @@ class MegaMoeFlashRuntime:
 -        if routed:
 -            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False)
 -            id_ptr = Int64(self.ids_buf.data_ptr())
 -            wt_ptr = Int64(self.wts_buf.data_ptr())
 -        elif topk_ids is not None and topk_weights is not None:
 +        if topk_ids is not None and topk_weights is not None:
-@@ -956 +845,2 @@ class MegaMoeFlashRuntime:
+@@ -767 +661,2 @@ class MegaMoeFlashRuntime:
 -                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
 +                    fused_gate, hidden_states, routing_bias, routed_scaling_factor,
 +                    shared_experts=shared_experts if inter == 512 else None,
-@@ -958,0 +849 @@ class MegaMoeFlashRuntime:
+@@ -769,0 +665 @@ class MegaMoeFlashRuntime:
 +            early_fc1 = self._early_fc1_serves(inter, m, xp)
-@@ -961 +852 @@ class MegaMoeFlashRuntime:
+@@ -772 +668 @@ class MegaMoeFlashRuntime:
 -                early_fc1=self._early_fc1_serves(inter, m, xp),
 +                early_fc1=early_fc1,
-@@ -962,0 +854,4 @@ class MegaMoeFlashRuntime:
+@@ -773,0 +670,4 @@ class MegaMoeFlashRuntime:
 +            if early_fc1 and not getattr(self, "_h54_m6_dispatch_logged", False):
 +                logger.info("H54 TP4 M6 expert dispatch xdb_q6_pf4_sf (%d clusters, h127=%d)",
 +                            self.nclusters, self.early_fc1_h127)
@@ -3265,10 +3260,15 @@ index d5a18e575808bca55020fec7e903701f2a1c032f..00000000000000000000000000000000
 -            cuda.CUstream(torch.cuda.current_stream(hidden_states.device).cuda_stream),
 -        )
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py b/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
-index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14a10d3720 100644
+index 8e4985f7bfecec161ab6acff13b04c23090dca02..1f08170578519ab0e97b567885ccf4a9f961314b 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/router_route.py
-@@ -78 +78,8 @@ def load_router_route(
+@@ -19,0 +20 @@ import ctypes
++import logging
+@@ -32,0 +34,2 @@ from sgl_nvidia_mega.common.jit import load as _load
++logger = logging.getLogger(__name__)
++
+@@ -75 +78,8 @@ def load_router_route(
 -    device_index: int, mtiles: int, prof: bool = False, fast_topk: bool = True, verify: bool = False
 +    device_index: int,
 +    mtiles: int,
@@ -3278,7 +3278,7 @@ index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14
 +    preload: bool = False,
 +    gate_warp: bool = False,
 +    shared_prefetch: bool = False,
-@@ -88,0 +96,12 @@ def load_router_route(
+@@ -87,0 +98,12 @@ def load_router_route(
 +        if preload:
 +            if not verify:
 +                raise ValueError("H54 preloading requires the SM103 verification router")
@@ -3291,10 +3291,10 @@ index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14
 +            if not gate_warp:
 +                raise ValueError("Shared prefetch requires the nine-warp H54 verification path")
 +            options += ("-DRR_SHARED_ENABLE=1",)
-@@ -95 +114 @@ def load_router_route(
+@@ -94 +116 @@ def load_router_route(
 -        kernel = _load(cubin, SYMBOL, (THREADS, 1, 1), _smem_bytes(mtiles))
 +        kernel = _load(cubin, SYMBOL, (288 if gate_warp else THREADS, 1, 1), _smem_bytes(mtiles))
-@@ -131,0 +151,16 @@ def stock_min_m() -> Optional[int]:
+@@ -116,0 +139,16 @@ def stock_min_m() -> Optional[int]:
 +def _shared_ptrs(shared, device, m):
 +    """Check the per-rank BF16 shared expert projections before graph capture."""
 +    if shared is None or m != 6:
@@ -3311,7 +3311,7 @@ index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14
 +    return up.data_ptr(), down.data_ptr()
 +
 +
-@@ -145,0 +181,12 @@ class FusedRouterRoute:
+@@ -130,0 +169,12 @@ class FusedRouterRoute:
 +        self.preload = (
 +            self.verify and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_ROUTE_PRELOAD", "").strip() == "1"
 +        )
@@ -3324,12 +3324,12 @@ index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14
 +            "SGLANG_NVIDIA_MEGA_VERIFY_GATE_TP4_PREFETCH", ""
 +        ).strip() == "1"
 +        self._shared_logged = False
-@@ -147 +194 @@ class FusedRouterRoute:
+@@ -132 +182 @@ class FusedRouterRoute:
 -            mt: load_router_route(idx, mt, prof, fast_topk, self.verify)
 +            mt: load_router_route(idx, mt, prof, fast_topk, self.verify, self.preload, self.gate_warp, self.shared_prefetch)
-@@ -187,0 +235 @@ class FusedRouterRoute:
+@@ -159,0 +210 @@ class FusedRouterRoute:
 +        shared_experts=None,
-@@ -190,0 +239,7 @@ class FusedRouterRoute:
+@@ -162,0 +214,7 @@ class FusedRouterRoute:
 +        extra = []
 +        if self.shared_prefetch:
 +            up, down = _shared_ptrs(shared_experts, x.device, m)
@@ -3337,7 +3337,7 @@ index e3c7507c12e4390faf8d81e9a1262cf33ab73671..8f7ff8588e6b27c318bf8ab57edf8f14
 +            if up and not self._shared_logged:
 +                logger.info("H54 verification router prefetch active for shared TP4 M6 weights")
 +                self._shared_logged = True
-@@ -206,0 +262 @@ class FusedRouterRoute:
+@@ -178,0 +237 @@ class FusedRouterRoute:
 +                *extra,
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/src/gate_quant_12.cu b/sgl_nvidia_mega/glm5_next/sm103/moe/src/gate_quant_12.cu
 deleted file mode 100644
@@ -3784,7 +3784,7 @@ index a23a312098dec60003864023739e55f054f14475..00000000000000000000000000000000
 -  }
 -}
 diff --git a/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu b/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
-index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433ade1f1232 100644
+index d70ba8aa22c2e4a7110800d929eaddb93b2aec00..ed5ac01c3d7429d29f10513c089b8afab6d7dcb1 100644
 --- a/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
 +++ b/sgl_nvidia_mega/glm5_next/sm103/moe/src/router_route.cu
 @@ -32,0 +33,13 @@
@@ -3801,12 +3801,12 @@ index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433a
 +#ifndef RR_GATE_WARP
 +#define RR_GATE_WARP 0
 +#endif
-@@ -80,2 +93,2 @@ constexpr unsigned int kTilesPerCta = kTiles / 2;                    // 9
+@@ -82,2 +95,2 @@ constexpr unsigned int kTilesPerCta = kTiles / 2;                    // 9
 -constexpr unsigned int kWarps = kTilesPerCta * 2;                    // 18
 -constexpr unsigned int kThreads = kWarps * kWarpThreads;             // 576
 +constexpr unsigned int kWarps = kTilesPerCta * (RR_GATE_WARP ? 1 : 2);
 +constexpr unsigned int kThreads = kWarps * kWarpThreads;
-@@ -99,0 +113,10 @@ constexpr unsigned int kOffS = kOffP + kSizeP;
+@@ -101,0 +115,10 @@ constexpr unsigned int kOffS = kOffP + kSizeP;
 +#if RR_ROUTE_PRELOAD
 +// The partner barrier retires every s_x read before the CTA writes s_s.
 +// Four extra floats move each of the four adjacent token pairs eight banks apart.
@@ -3817,7 +3817,7 @@ index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433a
 +constexpr unsigned int kStageStride = kHalfN;
 +constexpr unsigned int kStage = kOffS;
 +#endif
-@@ -116,0 +140,11 @@ __device__ __forceinline__ void LoadWords(Words& r, const unsigned short* p) {
+@@ -118,0 +142,11 @@ __device__ __forceinline__ void LoadWords(Words& r, const unsigned short* p) {
 +#if RR_ROUTE_PRELOAD
 +// Keep these reads of immutable router weights ahead of the producer wait.
 +// In the stock build ptxas can sink ordinary read-only loads past ACQBULK.
@@ -3829,7 +3829,7 @@ index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433a
 +}
 +#endif
 +
-@@ -186,0 +221,47 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
+@@ -188,0 +223,47 @@ __device__ __forceinline__ float RoutingWeight(float scale, float score, float t
 +// SPDX-License-Identifier: Apache-2.0
 +// A TP4 M6 shared FFN shard is 8 MiB gate/up and 4 MiB down. The
 +// request carries no dependencies. The two shared GEMMs still read the
@@ -3877,17 +3877,17 @@ index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433a
 +}
 +#endif
 +
-@@ -192 +273,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -194 +275,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 -    long long stride_x, unsigned int num_tokens, unsigned long long* __restrict__ prof) {
 +    long long stride_x, unsigned int num_tokens, unsigned long long* __restrict__ prof
 +#if RR_SHARED_PREFETCH
 +    , const unsigned char* __restrict__ shared_up, const unsigned char* __restrict__ shared_down
 +#endif
 +) {
-@@ -197 +282 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -199 +284 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 -  float* const s_s = reinterpret_cast<float*>(smem + kOffS);
 +  float* const s_s = reinterpret_cast<float*>(smem + kStage);
-@@ -206,0 +292,93 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -208,0 +294,93 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_GATE_WARP
 +// SPDX-License-Identifier: Apache-2.0
 +// One warp keeps all four splits of this tile and K rank. Keeping their
@@ -3981,78 +3981,78 @@ index f3b88d426d961cd0d59b95d8a87d39b759b5a48d..7236a9d265be6d8871eaec7ddb89433a
 +  const unsigned int tl = warp_id - q * kTilesPerCta;
 +  const unsigned int tile = half * kTilesPerCta + tl;
 +#else
-@@ -209,0 +388 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -211,0 +390 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -219,0 +399,3 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -221,0 +401,3 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_ROUTE_PRELOAD
 +    for (unsigned int hh = 0; hh < 2; ++hh) PreloadWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
 +#else
-@@ -220,0 +403 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -222,0 +405 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -240,0 +424,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -234,0 +418,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_ROUTE_PRELOAD
 +  // All producer CTAs are resident. Retire cluster initialization before
 +  // waiting on X, leaving the shared-memory exchange free of cluster barriers.
 +  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
 +#endif
-@@ -293,0 +482,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -287,0 +476,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_ROUTE_PRELOAD
 +  // Producers 0..8 hold all nine tiles and participate in routing.
 +  // Partners 9..17 have published their only contribution.
 +  if (q != 0) return;
 +#endif
-@@ -319 +512 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -313 +506 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 -        s_s[token * kHalfN + tl * kTileN + row] = sums[r];
 +        s_s[token * kStageStride + tl * kTileN + row] = sums[r];
-@@ -324 +517 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -318 +511 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 -        s_s[token * kHalfN + tl * kTileN + row] = sum;
 +        s_s[token * kStageStride + tl * kTileN + row] = sum;
-@@ -328,0 +522,4 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -322,0 +516,4 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_ROUTE_PRELOAD
 +  static_assert(kTokens * kVecPerToken == kTilesPerCta * kWarpThreads);
 +  asm volatile("bar.sync 2, %0;" :: "n"(kTilesPerCta * kWarpThreads) : "memory");
 +#else
-@@ -329,0 +527 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -323,0 +521 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -332,0 +531 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -326,0 +525 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if !RR_ROUTE_PRELOAD
-@@ -333,0 +533 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -327,0 +527 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -342 +542 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -336 +536 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 -      const float4 val = *reinterpret_cast<const float4*>(s_s + n * kHalfN + e4);
 +      const float4 val = *reinterpret_cast<const float4*>(s_s + n * kStageStride + e4);
-@@ -350,0 +551 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -344,0 +545 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -369,0 +571,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -362,0 +564,6 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_GATE_WARP
 +    const unsigned int pos = (idx & ~15u) | ((idx & 7u) << 1) | ((idx >> 3) & 1u);
 +    float lv = s_in[pos];
 +#pragma unroll
 +    for (unsigned int r = 1; r < kStockCluster; ++r) lv += s_in[r * kN + pos];
 +#else
-@@ -372,0 +580 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -365,0 +573 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
-@@ -564,0 +773,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -505,0 +714,5 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#if RR_ROUTE_PRELOAD
 +  // Exactly eight valid scores. The first two XOR partners of lanes
 +  // 0..7 are padding zeros. The sigmoid has no subnormal finite outputs.
 +  for (int offset = 4; offset >= 1; offset >>= 1) total = RoutingAdd(total, __shfl_xor_sync(0xFFFFFFFFu, total, offset));
 +#else
-@@ -565,0 +779 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
+@@ -506,0 +720 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
 +#endif
 diff --git a/sgl_nvidia_mega/spec_step/runner.py b/sgl_nvidia_mega/spec_step/runner.py
-index 11349e9ff9673b12c01cc009bf95242efabfb870..5538d91a1558248b0801faf59a8313d09ce0eda1 100644
+index 9cdbdbd25fe32360e3eaf91735c68be9de357775..e3bf77d9ce009f2c6c86aa6f805800981e58c59b 100644
 --- a/sgl_nvidia_mega/spec_step/runner.py
 +++ b/sgl_nvidia_mega/spec_step/runner.py
 @@ -502 +501,0 @@ def _h137_take():
 -_PD_WIDE_STAGE = os.environ.get("SGLANG_OPT_SPEC_PD_WIDE_STAGE") == "1"
-@@ -1043 +1042 @@ class EagleStepCudaGraphRunner:
+@@ -1032 +1031 @@ class EagleStepCudaGraphRunner:
 -                and not (self._h137_folds and (_PD_WIDE_STAGE or self._h79_pending is not None))
 +                and not (self._h137_folds and self._h79_pending is not None)
-@@ -1577 +1576 @@ class EagleStepCudaGraphRunner:
+@@ -1560 +1559 @@ class EagleStepCudaGraphRunner:
 -                or (self._h137_folds and (_PD_WIDE_STAGE or self._h79_pending is not None))
 +                or (self._h137_folds and self._h79_pending is not None)
-@@ -1599,8 +1597,0 @@ class EagleStepCudaGraphRunner:
+@@ -1582,8 +1580,0 @@ class EagleStepCudaGraphRunner:
 -            if _PD_WIDE_STAGE and folds:
 -                from sglang.srt.speculative import h137_glue
 -

@@ -109,8 +109,6 @@ MOE_FP_MAX_M = 8  # engine_flash.FP_MAX_ROWS
 # the standalone route kernel then triggers its dependents only after its own wait (x complete).
 MOE_XPRE_ENV = "SGLANG_NVIDIA_MEGA_MOE_QUANT_BEFORE_WAIT"
 MOE_EARLY_FC1_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_FC1"
-# H54 measurement only (eager servers): compare every fused router+route call with the stock path
-_H54_CHECK = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK", "").strip() == "1"
 
 
 def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
@@ -125,173 +123,6 @@ def _env_choice(name: str, allowed: Tuple[int, ...]) -> int:
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
-
-
-# H17 measurement only (default off; it adds ~5 small kernels per MoE layer, so never in a timed arm):
-# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS=1 accumulates, per verify/decode row count m, the routed-expert union
-# (distinct experts), the engine tile count (sum over experts of ceil(rows/8)) and the number of experts with
-# > 8 rows, on the device (CUDA-graph safe: static shapes), and a daemon thread on TP rank 0 logs them every
-# SGLANG_NVIDIA_MEGA_MOE_UNION_STATS_S seconds ("MOE_UNION m=.. calls=.. union=.. tiles=.. over8=..").
-MOE_UNION_STATS_ENV = "SGLANG_NVIDIA_MEGA_MOE_UNION_STATS"
-
-
-class _UnionStats:
-    def __init__(self, device: torch.device) -> None:
-        import threading
-
-        self.device = device
-        # [m, (calls, union, tiles, over8, union^2)] for m = 0..32
-        self.acc = torch.zeros((MAX_ROWS + 1, 5), dtype=torch.float64, device=device)
-        self.ones = torch.ones((MAX_ROWS * TOP_K,), dtype=torch.int32, device=device)
-        self.cnt = torch.zeros((NUM_EXPERTS,), dtype=torch.int32, device=device)
-        self.period = float(os.environ.get(MOE_UNION_STATS_ENV + "_S", "15") or 15)
-        self.rank0 = True
-        try:
-            import torch.distributed as dist
-
-            self.rank0 = (not dist.is_initialized()) or dist.get_rank() == 0
-        except Exception:  # noqa: BLE001
-            pass
-        if self.rank0:
-            threading.Thread(target=self._loop, daemon=True, name="moe-union-stats").start()
-
-    def record(self, ids: torch.Tensor, m: int) -> None:
-        flat = ids[:m].reshape(-1).to(torch.int64)
-        self.cnt.zero_()
-        self.cnt.index_add_(0, flat, self.ones[: flat.numel()])
-        c = self.cnt
-        u = (c > 0).sum().to(torch.float64)
-        t = ((c + 7) // 8).sum().to(torch.float64)
-        o = (c > 8).sum().to(torch.float64)
-        row = torch.stack([torch.ones_like(u), u, t, o, u * u])
-        self.acc[m].add_(row)
-
-    def _loop(self) -> None:
-        import time
-
-        torch.cuda.set_device(self.device)
-        last = None
-        while True:
-            time.sleep(self.period)
-            try:
-                a = self.acc.cpu()
-            except Exception as exc:  # noqa: BLE001
-                logger.info("MOE_UNION read failed: %r", exc)
-                continue
-            if last is not None and torch.equal(a, last):
-                continue
-            last = a
-            for m in range(1, MAX_ROWS + 1):
-                n = float(a[m, 0])
-                if n > 0:
-                    mu = float(a[m, 1]) / n
-                    sd = max(0.0, float(a[m, 4]) / n - mu * mu) ** 0.5
-                    logger.info(
-                        "MOE_UNION m=%d calls=%d union=%.2f sd=%.2f tiles=%.2f over8=%.3f",
-                        m, int(n), mu, sd, float(a[m, 2]) / n, float(a[m, 3]) / n,
-                    )
-
-
-# H127 measurement only (default off; ~8 small kernels per MoE layer, never in a timed arm):
-# SGLANG_NVIDIA_MEGA_MOE_UNION_DUMP=<dir> records, on EVERY rank, per MoE layer (in first-call order) and row count
-# m <= 8: a histogram of the routed-expert union D (distinct experts of the m rows' top-8), and a 512-deep ring of the
-# raw top-8 ids per call (rows padded with -1), on the device (CUDA-graph safe), and a daemon thread saves them every
-# SGLANG_NVIDIA_MEGA_MOE_UNION_DUMP_S seconds (default 20) to <dir>/moe_union_r<rank>.pt.
-MOE_UNION_DUMP_ENV = "SGLANG_NVIDIA_MEGA_MOE_UNION_DUMP"
-_UD_L, _UD_M, _UD_D, _UD_R = 64, 9, 65, 512
-_UD_TS = (0, 2, 3, 5, 6, 7, 8, 10, 11, 13, 31)
-
-
-class _UnionDump:
-    def __init__(self, device: torch.device, path: str) -> None:
-        import threading
-
-        self.device = device
-        self.path = path
-        self.hist = torch.zeros((_UD_L * _UD_M * _UD_D,), dtype=torch.float64, device=device)
-        self.ring = torch.full((_UD_L * _UD_R, 8 * TOP_K), -1, dtype=torch.int32, device=device)
-        self.ctr = torch.zeros((_UD_L,), dtype=torch.int64, device=device)
-        self.ones = torch.ones((MAX_ROWS * TOP_K,), dtype=torch.int32, device=device)
-        self.one64 = torch.ones((1,), dtype=torch.float64, device=device)
-        self.cnt = torch.zeros((NUM_EXPERTS,), dtype=torch.int32, device=device)
-        self.row = torch.full((8 * TOP_K,), -1, dtype=torch.int32, device=device)
-        self.layers: Dict[int, Tuple[int, int]] = {}
-        # SGLANG_NVIDIA_MEGA_MOE_UNION_DUMP_TRACE=1: the engines are compiled with the per-CTA globaltimer trace
-        # (engine_flash trace_addr) into self.tbuf; after every engine call its slots _UD_TS are copied into a
-        # 32-deep per-layer ring (in-server engine span = max(exit) - min(pdl_wait_done), per layer and call).
-        self.trace = _env_flag(MOE_UNION_DUMP_ENV + "_TRACE")
-        self.tbuf = torch.zeros((4 * 38 * 32,), dtype=torch.int64, device=device)
-        self.tsl = torch.tensor(_UD_TS, dtype=torch.int64, device=device)
-        self.tring = torch.zeros((_UD_L * 32, 4 * 38, len(_UD_TS)), dtype=torch.int64, device=device)
-        self.period = float(os.environ.get(MOE_UNION_DUMP_ENV + "_S", "20") or 20)
-        self.rank = 0
-        try:
-            import torch.distributed as dist
-
-            if dist.is_initialized():
-                self.rank = dist.get_rank()
-        except Exception:  # noqa: BLE001
-            pass
-        os.makedirs(path, exist_ok=True)
-        threading.Thread(target=self._loop, daemon=True, name="moe-union-dump").start()
-
-    def record(self, ids: torch.Tensor, m: int, layer: object) -> None:
-        if m > 8 or m < 1:
-            return
-        key = id(layer)
-        if key not in self.layers:
-            if len(self.layers) >= _UD_L:
-                return
-            self.layers[key] = (len(self.layers), int(getattr(layer, "layer_id", -1) or -1))
-        li = self.layers[key][0]
-        flat = ids[:m].reshape(-1)
-        self.cnt.zero_()
-        self.cnt.index_add_(0, flat.to(torch.int64), self.ones[: flat.numel()])
-        u = (self.cnt > 0).sum()
-        pos = (li * _UD_M + m) * _UD_D + u
-        self.hist.index_add_(0, pos.view(1), self.one64)
-        self.row.fill_(-1)
-        self.row[: flat.numel()].copy_(flat.to(torch.int32))
-        slot = self.ctr[li : li + 1] % _UD_R + li * _UD_R
-        self.ring.index_copy_(0, slot, self.row.view(1, -1))
-        self.ctr[li : li + 1].add_(1)
-
-    def snap(self, layer: object, ncta: int) -> None:
-        ent = self.layers.get(id(layer))
-        if ent is None or not self.trace:
-            return
-        li = ent[0]
-        slot = (self.ctr[li : li + 1] - 1) % 32 + li * 32
-        t = self.tbuf.view(4 * 38, 32).index_select(1, self.tsl)
-        self.tring.index_copy_(0, slot, t.view(1, 4 * 38, -1))
-
-    def _loop(self) -> None:
-        import time
-
-        torch.cuda.set_device(self.device)
-        last = None
-        while True:
-            time.sleep(self.period)
-            try:
-                c = self.ctr.cpu()
-                if last is not None and torch.equal(c, last):
-                    continue
-                last = c
-                out = {
-                    "hist": self.hist.cpu().view(_UD_L, _UD_M, _UD_D),
-                    "ring": self.ring.cpu().view(_UD_L, _UD_R, 8, TOP_K),
-                    "ctr": c,
-                    "layers": sorted(self.layers.values()),
-                    "rank": self.rank,
-                    "tring": self.tring.cpu().view(_UD_L, 32, 4 * 38, len(_UD_TS)) if self.trace else None,
-                    "tslots": _UD_TS,
-                    "time": time.time(),
-                }
-                tmp = os.path.join(self.path, f".moe_union_r{self.rank}.pt.tmp")
-                torch.save(out, tmp)
-                os.replace(tmp, os.path.join(self.path, f"moe_union_r{self.rank}.pt"))
-            except Exception as exc:  # noqa: BLE001
-                logger.info("MOE_UNION_DUMP failed: %r", exc)
 
 
 def get_prepared_moe_layer(experts: object) -> Optional[PreparedMoeLayer]:
@@ -388,6 +219,14 @@ class MegaMoeFlashRuntime:
     def __init__(self, device: torch.device) -> None:
         import cutlass.utils
 
+        # These diagnostics previously disabled some fused routing paths.
+        if (
+            os.environ.get("SGLANG_NVIDIA_MEGA_MOE_UNION_DUMP", "").strip()
+            or _env_flag("SGLANG_NVIDIA_MEGA_MOE_UNION_STATS")
+            or os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_ROUTER_FUSED_CHECK", "").strip() == "1"
+        ):
+            raise ValueError("Unset MOE_UNION_DUMP, MOE_UNION_STATS and ROUTER_FUSED_CHECK to use this MoE runtime")
+
         self.device = device
         self.max_m = mega_nvfp4_moe_max_m()
         self.fused_route_max_m = min(fused_route_max_m(), self.max_m)
@@ -448,9 +287,6 @@ class MegaMoeFlashRuntime:
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
         self.wts_buf = torch.empty((32, TOP_K), dtype=torch.float32, device=device)
 
-        self.union_stats = _UnionStats(device) if _env_flag(MOE_UNION_STATS_ENV) else None
-        _ud = os.environ.get(MOE_UNION_DUMP_ENV, "").strip()
-        self.union_dump = _UnionDump(device, _ud) if _ud else None
         # H54 (default off): router GEMM + top-8 route in one launch (router_route.py), built and
         # bitwise-checked in precompile_for_inter; None when off or declined.
         from .router_route import router_fused_enabled, router_fused_fork_after
@@ -468,8 +304,6 @@ class MegaMoeFlashRuntime:
             and self.max_m > MOE_FQ_MAX_M
             and not _env_flag("FLASHINFER_NVFP4_4OVER6")
             and not _env_flag("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
-            and self.union_stats is None
-            and self.union_dump is None
             and torch.cuda.get_device_capability(device) == (10, 3)
         ):
             from .quant_route import QuantRoute
@@ -612,11 +446,7 @@ class MegaMoeFlashRuntime:
                     xpre=key[11],
                     h127=key[12],
                     batch_experts=batch,
-                    trace_addr=(
-                        self.union_dump.tbuf.data_ptr()
-                        if (self.union_dump is not None and self.union_dump.trace)
-                        else 0
-                    ),
+                    trace_addr=0,
                 ),
                 z,
                 z,
@@ -749,9 +579,6 @@ class MegaMoeFlashRuntime:
             and fused.verify
             and self._quant_route is not None
             and self.max_m >= 12 > max(MOE_FQ_MAX_M, self.fused_route_max_m)
-            and self.union_stats is None
-            and self.union_dump is None
-            and not _H54_CHECK
             and not self.router_fused_fork_after
         ):
             try:
@@ -764,10 +591,6 @@ class MegaMoeFlashRuntime:
             else:
                 self._gate_quant_12 = gate12
                 logger.info("GateQuant12 enabled on SM103, bitwise check PASS")
-        if _H54_CHECK:
-            from .router_route import DeviceCheck
-
-            self._h54_dev_check = DeviceCheck(self.device)
         logger.info(
             "H54 fused router+route active for M %d..%d (bitwise check vs tiny_gemm_bf16 + MoeRouteTop8_Flash PASS)",
             fused.min_rows,
@@ -816,14 +639,6 @@ class MegaMoeFlashRuntime:
             None,
             torch.cuda.current_stream(hidden_states.device).cuda_stream,
         )
-        if _H54_CHECK:
-            if getattr(self, "_h54_dev_check", None) is None:
-                from .router_route import DeviceCheck
-
-                self._h54_dev_check = DeviceCheck(self.device)
-            self._h54_dev_check.run(
-                self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
-            )
 
     def launch_moe_to_fp32(
         self,
@@ -941,10 +756,6 @@ class MegaMoeFlashRuntime:
                 wts_arg = wts_arg * float(routed_scaling_factor)
             wts_arg = wts_arg.contiguous()
             eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
-            if self.union_stats is not None:
-                self.union_stats.record(ids_arg, m)
-            if self.union_dump is not None:
-                self.union_dump.record(ids_arg, m, layer)
             id_ptr = Int64(ids_arg.data_ptr())
             wt_ptr = Int64(wts_arg.data_ptr())
         elif fused_gate is not None:
@@ -960,10 +771,6 @@ class MegaMoeFlashRuntime:
                 inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
                 early_fc1=self._early_fc1_serves(inter, m, xp),
             )
-            if self.union_stats is not None:
-                self.union_stats.record(self.ids_buf, m)
-            if self.union_dump is not None:
-                self.union_dump.record(self.ids_buf, m, layer)
             id_ptr = Int64(self.ids_buf.data_ptr())
             wt_ptr = Int64(self.wts_buf.data_ptr())
         else:
@@ -995,10 +802,6 @@ class MegaMoeFlashRuntime:
                     cstr,
                 )
                 eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
-                if self.union_stats is not None:
-                    self.union_stats.record(self.ids_buf, m)
-                if self.union_dump is not None:
-                    self.union_dump.record(self.ids_buf, m, layer)
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
 
@@ -1019,8 +822,6 @@ class MegaMoeFlashRuntime:
             Int32(self.nclusters),
             cstr,
         )
-        if self.union_dump is not None:
-            self.union_dump.snap(layer, 4 * self.nclusters)
         return out_slice
 
     def finalize_fp32_to_bf16(
