@@ -43,6 +43,14 @@ def log_dispatch_once(event: str, source: str, **details) -> None:
     if not EXPLICIT or event in _seen:
         return
     _seen.add(event)
+    # First graph capture can happen after profiling starts. Keep timed
+    # diagnostics to initialization and use the existing replay counters.
+    if "SGLANG_SIMULATE_ACC_LEN" in os.environ and event not in (
+        "plugin_registered",
+        "target_build",
+        "draft_build",
+    ):
+        return
     extra = " ".join(f"{key}={value}" for key, value in details.items())
     print(
         f"[agentx-mega] event={event} profile={PROFILE} pid={os.getpid()} "
