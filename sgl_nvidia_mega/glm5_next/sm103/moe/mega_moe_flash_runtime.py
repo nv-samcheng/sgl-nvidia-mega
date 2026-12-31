@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import dataclasses
 import logging
 import os
@@ -325,16 +327,29 @@ class MegaFp32DeferredFinalize(DeferredFinalize, frozen=True):
         return self.finish()
 
 
-def _pick_q_acc(inter: int, m: int) -> int:
-    # SM103 q_acc split across intermediate_size_per_partition and token count M:
-    #   TP8 (inter=256):  q_acc=1 for M<=8, q_acc=2 for M>=9
-    #   TP4 (inter=512):  q_acc=1 for M<=6, q_acc=2 for M>=7
-    #   TP2 (inter=1024): q_acc=2 for all M<=16
-    if inter == 256:
-        return 1 if m <= 8 else 2
-    if inter == 512:
-        return 1 if m <= 6 else 2
-    return 2
+if agentx.TP16_C1:
+    def _pick_q_acc(inter: int, m: int) -> int:
+        # SM103 q_acc split across intermediate_size_per_partition and token count M:
+        #   TP16 (inter=128): opt-in, same q_acc split as TP8
+        #   TP8 (inter=256):  q_acc=1 for M<=8, q_acc=2 for M>=9
+        #   TP4 (inter=512):  q_acc=1 for M<=6, q_acc=2 for M>=7
+        #   TP2 (inter=1024): q_acc=2 for all M<=16
+        if inter in (128, 256):
+            return 1 if m <= 8 else 2
+        if inter == 512:
+            return 1 if m <= 6 else 2
+        return 2
+else:
+    def _pick_q_acc(inter: int, m: int) -> int:
+        # SM103 q_acc split across intermediate_size_per_partition and token count M:
+        #   TP8 (inter=256):  q_acc=1 for M<=8, q_acc=2 for M>=9
+        #   TP4 (inter=512):  q_acc=1 for M<=6, q_acc=2 for M>=7
+        #   TP2 (inter=1024): q_acc=2 for all M<=16
+        if inter == 256:
+            return 1 if m <= 8 else 2
+        if inter == 512:
+            return 1 if m <= 6 else 2
+        return 2
 
 
 def _verify_trtllm_layout_once(device: torch.device, inter: int) -> None:
@@ -412,6 +427,25 @@ class MegaMoeFlashRuntime:
         self.nclusters = int(
             cutlass.utils.HardwareInfo(dev_idx).get_max_active_clusters(4)
         )
+        if agentx.MULTI_NODE_C1:
+            if agentx.TP8_C1:
+                # Only the admitted SM103 H54 six-row specialization opts into
+                # single-token transfers and staged scales. Use the measured exit
+                # schedule locally unless the operator explicitly kept the barrier.
+                # Its 48 distinct picks can span 384 units. At least two clusters
+                # keep each scale table within 256 units. At most 64 clusters put
+                # every TP4 first-wave transfer in the first eight expert tiles.
+                # TP8 explicitly handles the remaining clusters, including empty ones.
+                self.early_tp8 = _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP8")
+            else:
+                # Only the admitted SM103 H54 six-row specialization opts into
+                # single-token transfers and staged scales. Use the measured exit
+                # schedule locally unless the operator explicitly kept the barrier.
+                # Its 48 distinct picks can span 384 units. At least two clusters
+                # keep each scale table within 256 units. At most 64 clusters put
+                # every TP4 first-wave transfer in the first eight expert tiles.
+                # TP16 explicitly handles the remaining clusters, including empty ones.
+                self.early_tp16 = _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
         # Only the admitted SM103 H54 six-row specialization opts into
         # single-token transfers and staged scales. Use the measured exit
         # schedule locally unless the operator explicitly kept the barrier.
@@ -431,18 +465,19 @@ class MegaMoeFlashRuntime:
             and torch.cuda.get_device_capability(device) == (10, 3)
         )
         self.early_fc1_h127 = 40 if skip not in os.environ or _env_flag(skip) else 8
-        # At 32 or more clusters, 256 tiles * four groups per tile
-        # need at most 32 groups or 64 units per cluster.
-        self.batch_experts = (
-            _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_TP4_BATCH")
-            and self.depth == 3
-            and not self.early
-            and not self.bal
-            and 32 <= self.nclusters <= 64
-            and scales not in os.environ
-            and skip not in os.environ
-            and torch.cuda.get_device_capability(device) == (10, 3)
-        )
+        if not agentx.C1:
+            # At 32 or more clusters, 256 tiles * four groups per tile
+            # need at most 32 groups or 64 units per cluster.
+            self.batch_experts = (
+                _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_TP4_BATCH")
+                and self.depth == 3
+                and not self.early
+                and not self.bal
+                and 32 <= self.nclusters <= 64
+                and scales not in os.environ
+                and skip not in os.environ
+                and torch.cuda.get_device_capability(device) == (10, 3)
+            )
         # Static FP32 atomic accumulation buffer (ALWAYS zeroed in-place by consumer!)
         self.out_fp32 = torch.zeros((32, HIDDEN), dtype=torch.float32, device=device)
         self.ids_buf = torch.empty((32, TOP_K), dtype=torch.int32, device=device)
@@ -461,24 +496,25 @@ class MegaMoeFlashRuntime:
         self._engine_cache: Dict[Tuple, object] = {}
         self._route_cache: Dict[Tuple[bool, bool], object] = {}
         self._fin_cache: Dict[bool, object] = {}
-        self._quant_route = None
-        self._gate_quant_12 = None
-        if (
-            _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM_NEXT_QUANT_ROUTE")
-            and self.max_m > MOE_FQ_MAX_M
-            and not _env_flag("FLASHINFER_NVFP4_4OVER6")
-            and not _env_flag("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
-            and self.union_stats is None
-            and self.union_dump is None
-            and torch.cuda.get_device_capability(device) == (10, 3)
-        ):
-            from .quant_route import QuantRoute
+        if not agentx.C1:
+            self._quant_route = None
+            self._gate_quant_12 = None
+            if (
+                _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM_NEXT_QUANT_ROUTE")
+                and self.max_m > MOE_FQ_MAX_M
+                and not _env_flag("FLASHINFER_NVFP4_4OVER6")
+                and not _env_flag("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH")
+                and self.union_stats is None
+                and self.union_dump is None
+                and torch.cuda.get_device_capability(device) == (10, 3)
+            ):
+                from .quant_route import QuantRoute
 
-            # Like ids_buf/wts_buf these are reused on the routed stream.
-            self._quant_route = QuantRoute.build(device)
-            self._x_fp4 = torch.empty((MAX_ROWS, HIDDEN // 2), dtype=torch.uint8, device=device)
-            self._x_sf = torch.empty((MAX_ROWS, HIDDEN // 16), dtype=torch.uint8, device=device)
-            logger.info("SM103 NVFP4 quantization and top-8 routing ready for 9..%d rows", self.max_m)
+                # Like ids_buf/wts_buf these are reused on the routed stream.
+                self._quant_route = QuantRoute.build(device)
+                self._x_fp4 = torch.empty((MAX_ROWS, HIDDEN // 2), dtype=torch.uint8, device=device)
+                self._x_sf = torch.empty((MAX_ROWS, HIDDEN // 16), dtype=torch.uint8, device=device)
+                logger.info("SM103 NVFP4 quantization and top-8 routing ready for 9..%d rows", self.max_m)
 
     def _get_route(self, logits_bf16: bool, bias_bf16: bool, trigger_after_wait: bool = False):
         key = (bool(logits_bf16), bool(bias_bf16), bool(trigger_after_wait))
@@ -559,28 +595,46 @@ class MegaMoeFlashRuntime:
         if fused_route:
             fast_pack = False
         xpre = bool(xpre) and bool(fuse_quant) and bool(fast_pack) and not fused_route
-        # Only the prequantized TP4 q_acc=2 key changes. This condition
-        # is identical during precompile and graph capture.
-        batch = (
-            self.batch_experts and inter == 512 and q_acc == 2
-            and not (early or early_fc1 or fast_pack or fuse_quant or fused_route)
-        )
-        key = (
-            int(inter),
-            int(q_acc),
-            float(swiglu_limit),
-            bool(fused_route),
-            bool(logits_bf16) if fused_route else False,
-            bool(bias_bf16) if fused_route else False,
-            bool(fuse_quant),
-            bool(early),
-            bool(fast_pack),
-            int(self.bal),
-            int(self.depth),
-            bool(xpre),
-            self.early_fc1_h127 if early_fc1 else (40 if batch else int(self.h127)),
-            bool(early_fc1),
-        )
+        if not agentx.C1:
+            # Only the prequantized TP4 q_acc=2 key changes. This condition
+            # is identical during precompile and graph capture.
+            batch = (
+                self.batch_experts and inter == 512 and q_acc == 2
+                and not (early or early_fc1 or fast_pack or fuse_quant or fused_route)
+            )
+            key = (
+                int(inter),
+                int(q_acc),
+                float(swiglu_limit),
+                bool(fused_route),
+                bool(logits_bf16) if fused_route else False,
+                bool(bias_bf16) if fused_route else False,
+                bool(fuse_quant),
+                bool(early),
+                bool(fast_pack),
+                int(self.bal),
+                int(self.depth),
+                bool(xpre),
+                self.early_fc1_h127 if early_fc1 else (40 if batch else int(self.h127)),
+                bool(early_fc1),
+            )
+        else:
+            key = (
+                int(inter),
+                int(q_acc),
+                float(swiglu_limit),
+                bool(fused_route),
+                bool(logits_bf16) if fused_route else False,
+                bool(bias_bf16) if fused_route else False,
+                bool(fuse_quant),
+                bool(early),
+                bool(fast_pack),
+                int(self.bal),
+                int(self.depth),
+                bool(xpre),
+                self.early_fc1_h127 if early_fc1 else int(self.h127),
+                bool(early_fc1),
+            )
         fn = self._engine_cache.get(key)
         if fn is None:
             if torch.cuda.is_current_stream_capturing():
@@ -595,59 +649,120 @@ class MegaMoeFlashRuntime:
 
             z = Int64(0)
             engine = Nvfp4MoeSmallM_H54M6 if early_fc1 else Nvfp4MoeSmallM_Flash
-            fn = cute.compile(
-                engine(
-                    inter=key[0],
-                    q_acc=key[1],
-                    swiglu_limit=key[2],
-                    pre=2,
-                    fused_route=key[3],
-                    logits_bf16=key[4],
-                    bias_bf16=key[5],
-                    fuse_quant=key[6],
-                    early=key[7],
-                    fast_pack=key[8],
-                    bal=key[9],
-                    depth=key[10],
-                    xpre=key[11],
-                    h127=key[12],
-                    batch_experts=batch,
-                    trace_addr=(
-                        self.union_dump.tbuf.data_ptr()
-                        if (self.union_dump is not None and self.union_dump.trace)
-                        else 0
+            if not agentx.C1:
+                fn = cute.compile(
+                    engine(
+                        inter=key[0],
+                        q_acc=key[1],
+                        swiglu_limit=key[2],
+                        pre=2,
+                        fused_route=key[3],
+                        logits_bf16=key[4],
+                        bias_bf16=key[5],
+                        fuse_quant=key[6],
+                        early=key[7],
+                        fast_pack=key[8],
+                        bal=key[9],
+                        depth=key[10],
+                        xpre=key[11],
+                        h127=key[12],
+                        batch_experts=batch,
+                        trace_addr=(
+                            self.union_dump.tbuf.data_ptr()
+                            if (self.union_dump is not None and self.union_dump.trace)
+                            else 0
+                        ),
                     ),
-                ),
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                z,
-                Float32(1.0),
-                Int32(8),
-                z,
-                z,
-                z,
-                Int32(self.nclusters),
-                make_fake_stream(),
-            )
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    Float32(1.0),
+                    Int32(8),
+                    z,
+                    z,
+                    z,
+                    Int32(self.nclusters),
+                    make_fake_stream(),
+                )
+            else:
+                fn = cute.compile(
+                    engine(
+                        inter=key[0],
+                        q_acc=key[1],
+                        swiglu_limit=key[2],
+                        pre=2,
+                        fused_route=key[3],
+                        logits_bf16=key[4],
+                        bias_bf16=key[5],
+                        fuse_quant=key[6],
+                        early=key[7],
+                        fast_pack=key[8],
+                        bal=key[9],
+                        depth=key[10],
+                        xpre=key[11],
+                        h127=key[12],
+                        trace_addr=(
+                            self.union_dump.tbuf.data_ptr()
+                            if (self.union_dump is not None and self.union_dump.trace)
+                            else 0
+                        ),
+                    ),
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    z,
+                    Float32(1.0),
+                    Int32(8),
+                    z,
+                    z,
+                    z,
+                    Int32(self.nclusters),
+                    make_fake_stream(),
+                )
             self._engine_cache[key] = fn
         return fn
 
     def _early_fc1_serves(self, inter: int, m: int, xpre: bool) -> bool:
         # Only H54 guarantees valid distinct IDs on this internal buffer.
-        return (
-            self.early_fc1
-            and inter == 512
-            and m == 6
-            and xpre
-            and not self.router_fused_fork_after
-            and self.router_fused is not None
-            and self.router_fused.min_rows <= m <= self.router_fused.max_rows
-        )
+        if agentx.TP8_C1:
+            return (
+                self.early_fc1
+                and (inter == 512 or (inter == 256 and self.early_tp8))
+                and m == 6
+                and xpre
+                and not self.router_fused_fork_after
+                and self.router_fused is not None
+                and self.router_fused.min_rows <= m <= self.router_fused.max_rows
+            )
+        elif agentx.TP16_C1:
+            return (
+                self.early_fc1
+                and (inter == 512 or (inter == 128 and self.early_tp16 and self.nclusters >= 32))
+                and m == 6
+                and xpre
+                and not self.router_fused_fork_after
+                and self.router_fused is not None
+                and self.router_fused.min_rows <= m <= self.router_fused.max_rows
+            )
+        else:
+            return (
+                self.early_fc1
+                and inter == 512
+                and m == 6
+                and xpre
+                and not self.router_fused_fork_after
+                and self.router_fused is not None
+                and self.router_fused.min_rows <= m <= self.router_fused.max_rows
+            )
 
     def precompile_for_inter(
         self,
@@ -656,7 +771,10 @@ class MegaMoeFlashRuntime:
         logits_bf16_modes: Tuple[bool, ...] = (False, True),
         bias_bf16_modes: Tuple[bool, ...] = (False, True),
     ) -> None:
-        q_accs = (1, 2) if inter in (256, 512) else (2,)
+        if agentx.TP16_C1:
+            q_accs = (1, 2) if inter in (128, 256, 512) else (2,)
+        else:
+            q_accs = (1, 2) if inter in (256, 512) else (2,)
         if self.router_fused_requested and self.router_fused is None:
             self._build_router_fused()
         if self._early_fc1_serves(inter, 6, self.xpre):
@@ -665,11 +783,19 @@ class MegaMoeFlashRuntime:
                 fuse_quant=True, fast_pack=True, xpre=True, early_fc1=True,
             )
             if not getattr(self, "_early_fc1_logged", False):
-                logger.info(
-                    "H54 early FC1 enabled for TP4 M=6 (%d clusters, h127=%d)",
-                    self.nclusters,
-                    self.early_fc1_h127,
-                )
+                if agentx.MULTI_NODE_C1:
+                    logger.info(
+                        "H54 early FC1 enabled for TP%d M=6 (%d clusters, h127=%d)",
+                        2048 // inter,
+                        self.nclusters,
+                        self.early_fc1_h127,
+                    )
+                else:
+                    logger.info(
+                        "H54 early FC1 enabled for TP4 M=6 (%d clusters, h127=%d)",
+                        self.nclusters,
+                        self.early_fc1_h127,
+                    )
                 self._early_fc1_logged = True
         # Finalizers (with and without shared add)
         self._get_fin(False)
@@ -744,26 +870,27 @@ class MegaMoeFlashRuntime:
             self.router_fused = None
             return
         self.router_fused = fused
-        if (
-            os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_QUANT_12", "").strip() == "1"
-            and fused.verify
-            and self._quant_route is not None
-            and self.max_m >= 12 > max(MOE_FQ_MAX_M, self.fused_route_max_m)
-            and self.union_stats is None
-            and self.union_dump is None
-            and not _H54_CHECK
-            and not self.router_fused_fork_after
-        ):
-            try:
-                from .gate_quant_12 import GateQuant12
+        if not agentx.C1:
+            if (
+                os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_QUANT_12", "").strip() == "1"
+                and fused.verify
+                and self._quant_route is not None
+                and self.max_m >= 12 > max(MOE_FQ_MAX_M, self.fused_route_max_m)
+                and self.union_stats is None
+                and self.union_dump is None
+                and not _H54_CHECK
+                and not self.router_fused_fork_after
+            ):
+                try:
+                    from .gate_quant_12 import GateQuant12
 
-                gate12 = GateQuant12(self.device)
-                gate12.verify(self, w, b, ROUTED_SCALE)
-            except Exception as exc:
-                logger.warning("GateQuant12 declined: %r", exc)
-            else:
-                self._gate_quant_12 = gate12
-                logger.info("GateQuant12 enabled on SM103, bitwise check PASS")
+                    gate12 = GateQuant12(self.device)
+                    gate12.verify(self, w, b, ROUTED_SCALE)
+                except Exception as exc:
+                    logger.warning("GateQuant12 declined: %r", exc)
+                else:
+                    self._gate_quant_12 = gate12
+                    logger.info("GateQuant12 enabled on SM103, bitwise check PASS")
         if _H54_CHECK:
             from .router_route import DeviceCheck
 
@@ -783,245 +910,454 @@ class MegaMoeFlashRuntime:
         if int(hidden_states.shape[0]) > self.max_m:
             return False
         w = getattr(gate, "weight", None)
-        return (
-            w is not None
-            and w.dtype == torch.bfloat16
-            and tuple(w.shape) == (288, HIDDEN)
-            and w.is_contiguous()
-            and routing_bias is not None
-            and routing_bias.dtype == torch.float32
-            and routing_bias.is_contiguous()
-            and routing_bias.numel() == 288
-            and w.data_ptr() % 16 == 0
-            and routing_bias.device == w.device == hidden_states.device == self.out_fp32.device
-            and (
-                f.serves(gate, hidden_states)
-                or (
-                    self._gate_quant_12 is not None
-                    and routing_bias.shape == (288,)
-                    and self._gate_quant_12.serves(gate, hidden_states)
+        if not agentx.C1:
+            return (
+                w is not None
+                and w.dtype == torch.bfloat16
+                and tuple(w.shape) == (288, HIDDEN)
+                and w.is_contiguous()
+                and routing_bias is not None
+                and routing_bias.dtype == torch.float32
+                and routing_bias.is_contiguous()
+                and routing_bias.numel() == 288
+                and w.data_ptr() % 16 == 0
+                and routing_bias.device == w.device == hidden_states.device == self.out_fp32.device
+                and (
+                    f.serves(gate, hidden_states)
+                    or (
+                        self._gate_quant_12 is not None
+                        and routing_bias.shape == (288,)
+                        and self._gate_quant_12.serves(gate, hidden_states)
+                    )
                 )
             )
-        )
-
-    def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
-        """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
-        self.router_fused(
-            hidden_states,
-            gate.weight,
-            routing_bias,
-            float(routed_scaling_factor),
-            self.ids_buf,
-            self.wts_buf,
-            None,
-            torch.cuda.current_stream(hidden_states.device).cuda_stream,
-        )
-        if _H54_CHECK:
-            if getattr(self, "_h54_dev_check", None) is None:
-                from .router_route import DeviceCheck
-
-                self._h54_dev_check = DeviceCheck(self.device)
-            self._h54_dev_check.run(
-                self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
-            )
-
-    def launch_moe_to_fp32(
-        self,
-        *,
-        layer,
-        hidden_states: torch.Tensor,
-        router_logits: Optional[torch.Tensor],
-        routing_bias: Optional[torch.Tensor],
-        routed_scaling_factor: float,
-        topk_ids: Optional[torch.Tensor] = None,
-        topk_weights: Optional[torch.Tensor] = None,
-        fused_gate=None,
-    ) -> torch.Tensor:
-        import cuda.bindings.driver as cuda
-        from cutlass import Float32, Int32, Int64
-        from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
-            quantize_hidden_states_fp4,
-        )
-
-        prepared = get_prepared_moe_layer(layer)
-        if prepared is None:
-            raise RuntimeError(
-                "Nvfp4MoeSmallM_Flash layer is missing prepared SM103 metadata"
-            )
-        m = int(hidden_states.shape[0])
-        inter = prepared.inter
-        swiglu_limit = prepared.swiglu_limit
-        qa = _pick_q_acc(inter, m)
-        cstr = cuda.CUstream(
-            torch.cuda.current_stream(hidden_states.device).cuda_stream
-        )
-
-        fq = (
-            self.fuse_quant
-            and m <= MOE_FQ_MAX_M
-            and hidden_states.dtype == torch.bfloat16
-        )
-        # H54 selected this branch before the layer metadata was available.
-        # Hand unsupported layer layouts back to the regular tiny GEMM path.
-        gate12 = None
-        if self._gate_quant_12 is not None and m == 12 and fused_gate is not None and fused_gate is not True:
-            gs = layer.w13_input_scale_quant
-            if (
-                inter == 512
-                and gs.dtype == torch.float32
-                and gs.is_contiguous()
-                and gs.device == hidden_states.device
-                and gs.numel() == 1
-                and topk_ids is None and topk_weights is None
-                and self.router_fused_serves(fused_gate, hidden_states, routing_bias)
-            ):
-                gate12 = self._gate_quant_12
-            else:
-                router_logits = fused_gate(hidden_states)
-                fused_gate = None
-        # The H54/engine quantizers retain the small rows. Only fuse the
-        # two standalone launches when both are actually needed.
-        routed = (
-            self._quant_route is not None
-            and inter == 512
-            and max(self.fused_route_max_m, MOE_FQ_MAX_M) < m <= self.max_m
-            and fused_gate is None
-            and hidden_states.device == self.out_fp32.device
-            and self._quant_route.handback_reason(
-                hidden_states, layer.w13_input_scale_quant, router_logits,
-                routing_bias, topk_ids, topk_weights,
-            ) is None
-        )
-        if gate12 is not None:
-            gate12.run(
-                hidden_states, fused_gate.weight, routing_bias, routed_scaling_factor,
-                gs, self._x_fp4, self._x_sf, self.ids_buf, self.wts_buf,
-            )
-            routed = True
-            x_ptr = Int64(self._x_fp4.data_ptr())
-            xs_ptr = Int64(self._x_sf.data_ptr())
-        elif routed:
-            self._quant_route.run(
-                hidden_states, layer.w13_input_scale_quant, router_logits,
-                routing_bias, routed_scaling_factor, self._x_fp4, self._x_sf,
-                self.ids_buf, self.wts_buf,
-            )
-            x_ptr = Int64(self._x_fp4.data_ptr())
-            xs_ptr = Int64(self._x_sf.data_ptr())
-        elif fq:
-            # The engine quantizes in-kernel with FlashInfer fp4_quantize's exact math
-            # (sf_vec 16, E4M3 scales, linear layout, global scale = input_scale_quant[0]).
-            x_bf16 = hidden_states.contiguous()
-            gscale = layer.w13_input_scale_quant
-            if gscale.dtype != torch.float32 or not gscale.is_contiguous():
-                gscale = gscale.float().contiguous()
-            x_ptr = Int64(x_bf16.data_ptr())
-            xs_ptr = Int64(gscale.data_ptr())
         else:
-            # Quantize BF16 hidden_states -> linear-layout NVFP4 (exact FlashInfer TRT-LLM match)
-            x_fp4, x_sf = quantize_hidden_states_fp4(
-                hidden_states, layer.w13_input_scale_quant
+            return (
+                w is not None
+                and w.dtype == torch.bfloat16
+                and tuple(w.shape) == (288, HIDDEN)
+                and w.is_contiguous()
+                and routing_bias is not None
+                and routing_bias.dtype == torch.float32
+                and routing_bias.is_contiguous()
+                and routing_bias.numel() == 288
+                and w.data_ptr() % 16 == 0
+                and routing_bias.device == w.device == hidden_states.device == self.out_fp32.device
+                and f.serves(gate, hidden_states)
             )
-            x_fp4_u8 = x_fp4.view(torch.uint8).contiguous()
-            x_sf_u8 = x_sf.view(torch.uint8).contiguous()
-            x_ptr = Int64(x_fp4_u8.data_ptr())
-            xs_ptr = Int64(x_sf_u8.data_ptr())
 
-        out_slice = self.out_fp32[:m]
-        fp = self.fast_pack and m <= MOE_FP_MAX_M
+    if not agentx.C1:
+        def launch_router_fused(self, gate, hidden_states, routing_bias, routed_scaling_factor) -> None:
+            """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
+            self.router_fused(
+                hidden_states,
+                gate.weight,
+                routing_bias,
+                float(routed_scaling_factor),
+                self.ids_buf,
+                self.wts_buf,
+                None,
+                torch.cuda.current_stream(hidden_states.device).cuda_stream,
+            )
+            if _H54_CHECK:
+                if getattr(self, "_h54_dev_check", None) is None:
+                    from .router_route import DeviceCheck
 
-        if routed:
-            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False)
-            id_ptr = Int64(self.ids_buf.data_ptr())
-            wt_ptr = Int64(self.wts_buf.data_ptr())
-        elif topk_ids is not None and topk_weights is not None:
-            ids_arg = topk_ids.to(torch.int32).contiguous()
-            wts_arg = topk_weights.to(torch.float32)
-            if routed_scaling_factor != 1.0:
-                wts_arg = wts_arg * float(routed_scaling_factor)
-            wts_arg = wts_arg.contiguous()
-            eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
-            if self.union_stats is not None:
-                self.union_stats.record(ids_arg, m)
-            if self.union_dump is not None:
-                self.union_dump.record(ids_arg, m, layer)
-            id_ptr = Int64(ids_arg.data_ptr())
-            wt_ptr = Int64(wts_arg.data_ptr())
-        elif fused_gate is not None:
-            # H54: router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash);
-            # it releases its dependents after its own wait, so the XPRE engine may read x early.
-            # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
-            if fused_gate is not True:
-                self.launch_router_fused(
-                    fused_gate, hidden_states, routing_bias, routed_scaling_factor
+                    self._h54_dev_check = DeviceCheck(self.device)
+                self._h54_dev_check.run(
+                    self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
                 )
-            xp = self.xpre and fq and fp
-            eng = self._get_engine(
-                inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
-                early_fc1=self._early_fc1_serves(inter, m, xp),
+    else:
+        def launch_router_fused(
+            self, gate, hidden_states, routing_bias, routed_scaling_factor, shared_experts=None
+        ) -> None:
+            """H54: ids/weights of every row into ids_buf/wts_buf (the pre-routed engine's inputs)."""
+            self.router_fused(
+                hidden_states,
+                gate.weight,
+                routing_bias,
+                float(routed_scaling_factor),
+                self.ids_buf,
+                self.wts_buf,
+                None,
+                torch.cuda.current_stream(hidden_states.device).cuda_stream,
+                shared_experts=shared_experts,
             )
-            if self.union_stats is not None:
-                self.union_stats.record(self.ids_buf, m)
-            if self.union_dump is not None:
-                self.union_dump.record(self.ids_buf, m, layer)
-            id_ptr = Int64(self.ids_buf.data_ptr())
-            wt_ptr = Int64(self.wts_buf.data_ptr())
-        else:
-            assert router_logits is not None and routing_bias is not None
-            logits_c = router_logits.contiguous()
-            bias_c = routing_bias.contiguous()
-            lb = logits_c.dtype == torch.bfloat16
-            bb = bias_c.dtype == torch.bfloat16
-            if m <= self.fused_route_max_m:
-                # In-SMEM fused top-8 routing (zero routing launch!). Exact w.r.t. the standalone
-                # path below: both call routing.top8_rows_288 on the same logits/bias loads with
-                # the same routing_sigmoid / routing_key / routing_weight PTX; the standalone
-                # kernel's FP32 global round-trip of ids/weights is lossless, and pack_in_smem
-                # reads the same (ids, weights) pairs from SMEM instead of global memory.
-                eng = self._get_engine(inter, qa, swiglu_limit, True, lb, bb, fq)
-                id_ptr = Int64(logits_c.data_ptr())
-                wt_ptr = Int64(bias_c.data_ptr())
+            if _H54_CHECK:
+                if getattr(self, "_h54_dev_check", None) is None:
+                    from .router_route import DeviceCheck
+
+                    self._h54_dev_check = DeviceCheck(self.device)
+                self._h54_dev_check.run(
+                    self, hidden_states, gate.weight, routing_bias, float(routed_scaling_factor), self.ids_buf, self.wts_buf
+                )
+
+    if not agentx.C1:
+        def launch_moe_to_fp32(
+            self,
+            *,
+            layer,
+            hidden_states: torch.Tensor,
+            router_logits: Optional[torch.Tensor],
+            routing_bias: Optional[torch.Tensor],
+            routed_scaling_factor: float,
+            topk_ids: Optional[torch.Tensor] = None,
+            topk_weights: Optional[torch.Tensor] = None,
+            fused_gate=None,
+        ) -> torch.Tensor:
+            import cuda.bindings.driver as cuda
+            from cutlass import Float32, Int32, Int64
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                quantize_hidden_states_fp4,
+            )
+
+            prepared = get_prepared_moe_layer(layer)
+            if prepared is None:
+                raise RuntimeError(
+                    "Nvfp4MoeSmallM_Flash layer is missing prepared SM103 metadata"
+                )
+            m = int(hidden_states.shape[0])
+            inter = prepared.inter
+            swiglu_limit = prepared.swiglu_limit
+            qa = _pick_q_acc(inter, m)
+            cstr = cuda.CUstream(
+                torch.cuda.current_stream(hidden_states.device).cuda_stream
+            )
+
+            fq = (
+                self.fuse_quant
+                and m <= MOE_FQ_MAX_M
+                and hidden_states.dtype == torch.bfloat16
+            )
+            # H54 selected this branch before the layer metadata was available.
+            # Hand unsupported layer layouts back to the regular tiny GEMM path.
+            gate12 = None
+            if self._gate_quant_12 is not None and m == 12 and fused_gate is not None and fused_gate is not True:
+                gs = layer.w13_input_scale_quant
+                if (
+                    inter == 512
+                    and gs.dtype == torch.float32
+                    and gs.is_contiguous()
+                    and gs.device == hidden_states.device
+                    and gs.numel() == 1
+                    and topk_ids is None and topk_weights is None
+                    and self.router_fused_serves(fused_gate, hidden_states, routing_bias)
+                ):
+                    gate12 = self._gate_quant_12
+                else:
+                    router_logits = fused_gate(hidden_states)
+                    fused_gate = None
+            # The H54/engine quantizers retain the small rows. Only fuse the
+            # two standalone launches when both are actually needed.
+            routed = (
+                self._quant_route is not None
+                and inter == 512
+                and max(self.fused_route_max_m, MOE_FQ_MAX_M) < m <= self.max_m
+                and fused_gate is None
+                and hidden_states.device == self.out_fp32.device
+                and self._quant_route.handback_reason(
+                    hidden_states, layer.w13_input_scale_quant, router_logits,
+                    routing_bias, topk_ids, topk_weights,
+                ) is None
+            )
+            if gate12 is not None:
+                gate12.run(
+                    hidden_states, fused_gate.weight, routing_bias, routed_scaling_factor,
+                    gs, self._x_fp4, self._x_sf, self.ids_buf, self.wts_buf,
+                )
+                routed = True
+                x_ptr = Int64(self._x_fp4.data_ptr())
+                xs_ptr = Int64(self._x_sf.data_ptr())
+            elif routed:
+                self._quant_route.run(
+                    hidden_states, layer.w13_input_scale_quant, router_logits,
+                    routing_bias, routed_scaling_factor, self._x_fp4, self._x_sf,
+                    self.ids_buf, self.wts_buf,
+                )
+                x_ptr = Int64(self._x_fp4.data_ptr())
+                xs_ptr = Int64(self._x_sf.data_ptr())
+            elif fq:
+                # The engine quantizes in-kernel with FlashInfer fp4_quantize's exact math
+                # (sf_vec 16, E4M3 scales, linear layout, global scale = input_scale_quant[0]).
+                x_bf16 = hidden_states.contiguous()
+                gscale = layer.w13_input_scale_quant
+                if gscale.dtype != torch.float32 or not gscale.is_contiguous():
+                    gscale = gscale.float().contiguous()
+                x_ptr = Int64(x_bf16.data_ptr())
+                xs_ptr = Int64(gscale.data_ptr())
             else:
-                # PDL-overlapped standalone MoeRouteTop8_Flash
+                # Quantize BF16 hidden_states -> linear-layout NVFP4 (exact FlashInfer TRT-LLM match)
+                x_fp4, x_sf = quantize_hidden_states_fp4(
+                    hidden_states, layer.w13_input_scale_quant
+                )
+                x_fp4_u8 = x_fp4.view(torch.uint8).contiguous()
+                x_sf_u8 = x_sf.view(torch.uint8).contiguous()
+                x_ptr = Int64(x_fp4_u8.data_ptr())
+                xs_ptr = Int64(x_sf_u8.data_ptr())
+
+            out_slice = self.out_fp32[:m]
+            fp = self.fast_pack and m <= MOE_FP_MAX_M
+
+            if routed:
+                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False)
+                id_ptr = Int64(self.ids_buf.data_ptr())
+                wt_ptr = Int64(self.wts_buf.data_ptr())
+            elif topk_ids is not None and topk_weights is not None:
+                ids_arg = topk_ids.to(torch.int32).contiguous()
+                wts_arg = topk_weights.to(torch.float32)
+                if routed_scaling_factor != 1.0:
+                    wts_arg = wts_arg * float(routed_scaling_factor)
+                wts_arg = wts_arg.contiguous()
+                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
+                if self.union_stats is not None:
+                    self.union_stats.record(ids_arg, m)
+                if self.union_dump is not None:
+                    self.union_dump.record(ids_arg, m, layer)
+                id_ptr = Int64(ids_arg.data_ptr())
+                wt_ptr = Int64(wts_arg.data_ptr())
+            elif fused_gate is not None:
+                # H54: router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash);
+                # it releases its dependents after its own wait, so the XPRE engine may read x early.
+                # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
+                if fused_gate is not True:
+                    self.launch_router_fused(
+                        fused_gate, hidden_states, routing_bias, routed_scaling_factor
+                    )
                 xp = self.xpre and fq and fp
-                r_fn = self._get_route(lb, bb, xp)
-                r_fn(
-                    Int64(logits_c.data_ptr()),
-                    Int64(bias_c.data_ptr()),
-                    Float32(routed_scaling_factor),
-                    Int64(self.ids_buf.data_ptr()),
-                    Int64(self.wts_buf.data_ptr()),
-                    Int32(m),
-                    cstr,
+                eng = self._get_engine(
+                    inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
+                    early_fc1=self._early_fc1_serves(inter, m, xp),
                 )
-                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
                 if self.union_stats is not None:
                     self.union_stats.record(self.ids_buf, m)
                 if self.union_dump is not None:
                     self.union_dump.record(self.ids_buf, m, layer)
                 id_ptr = Int64(self.ids_buf.data_ptr())
                 wt_ptr = Int64(self.wts_buf.data_ptr())
+            else:
+                assert router_logits is not None and routing_bias is not None
+                logits_c = router_logits.contiguous()
+                bias_c = routing_bias.contiguous()
+                lb = logits_c.dtype == torch.bfloat16
+                bb = bias_c.dtype == torch.bfloat16
+                if m <= self.fused_route_max_m:
+                    # In-SMEM fused top-8 routing (zero routing launch!). Exact w.r.t. the standalone
+                    # path below: both call routing.top8_rows_288 on the same logits/bias loads with
+                    # the same routing_sigmoid / routing_key / routing_weight PTX; the standalone
+                    # kernel's FP32 global round-trip of ids/weights is lossless, and pack_in_smem
+                    # reads the same (ids, weights) pairs from SMEM instead of global memory.
+                    eng = self._get_engine(inter, qa, swiglu_limit, True, lb, bb, fq)
+                    id_ptr = Int64(logits_c.data_ptr())
+                    wt_ptr = Int64(bias_c.data_ptr())
+                else:
+                    # PDL-overlapped standalone MoeRouteTop8_Flash
+                    xp = self.xpre and fq and fp
+                    r_fn = self._get_route(lb, bb, xp)
+                    r_fn(
+                        Int64(logits_c.data_ptr()),
+                        Int64(bias_c.data_ptr()),
+                        Float32(routed_scaling_factor),
+                        Int64(self.ids_buf.data_ptr()),
+                        Int64(self.wts_buf.data_ptr()),
+                        Int32(m),
+                        cstr,
+                    )
+                    eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
+                    if self.union_stats is not None:
+                        self.union_stats.record(self.ids_buf, m)
+                    if self.union_dump is not None:
+                        self.union_dump.record(self.ids_buf, m, layer)
+                    id_ptr = Int64(self.ids_buf.data_ptr())
+                    wt_ptr = Int64(self.wts_buf.data_ptr())
 
-        eng(
-            Int64(layer.w13_weight.data.data_ptr()),
-            x_ptr,
-            xs_ptr,
-            id_ptr,
-            wt_ptr,
-            Int64(layer.g1_alphas.data.data_ptr()),
-            Int64(layer.g2_alphas.data.data_ptr()),
-            Int64(prepared.w2_input_scale_quant.data_ptr()),
-            Float32(routed_scaling_factor),
-            Int32(m),
-            Int64(out_slice.data_ptr()),
-            Int64(layer.w13_weight_scale.data.data_ptr()),
-            Int64(prepared.fc2_records.data_ptr()),
-            Int32(self.nclusters),
-            cstr,
-        )
-        if self.union_dump is not None:
-            self.union_dump.snap(layer, 4 * self.nclusters)
-        return out_slice
+            eng(
+                Int64(layer.w13_weight.data.data_ptr()),
+                x_ptr,
+                xs_ptr,
+                id_ptr,
+                wt_ptr,
+                Int64(layer.g1_alphas.data.data_ptr()),
+                Int64(layer.g2_alphas.data.data_ptr()),
+                Int64(prepared.w2_input_scale_quant.data_ptr()),
+                Float32(routed_scaling_factor),
+                Int32(m),
+                Int64(out_slice.data_ptr()),
+                Int64(layer.w13_weight_scale.data.data_ptr()),
+                Int64(prepared.fc2_records.data_ptr()),
+                Int32(self.nclusters),
+                cstr,
+            )
+            if self.union_dump is not None:
+                self.union_dump.snap(layer, 4 * self.nclusters)
+            return out_slice
+    else:
+        def launch_moe_to_fp32(
+            self,
+            *,
+            layer,
+            hidden_states: torch.Tensor,
+            router_logits: Optional[torch.Tensor],
+            routing_bias: Optional[torch.Tensor],
+            routed_scaling_factor: float,
+            topk_ids: Optional[torch.Tensor] = None,
+            topk_weights: Optional[torch.Tensor] = None,
+            fused_gate=None,
+            shared_experts=None,
+        ) -> torch.Tensor:
+            import cuda.bindings.driver as cuda
+            from cutlass import Float32, Int32, Int64
+            from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
+                quantize_hidden_states_fp4,
+            )
+
+            prepared = get_prepared_moe_layer(layer)
+            if prepared is None:
+                raise RuntimeError(
+                    "Nvfp4MoeSmallM_Flash layer is missing prepared SM103 metadata"
+                )
+            m = int(hidden_states.shape[0])
+            inter = prepared.inter
+            swiglu_limit = prepared.swiglu_limit
+            qa = _pick_q_acc(inter, m)
+            cstr = cuda.CUstream(
+                torch.cuda.current_stream(hidden_states.device).cuda_stream
+            )
+
+            fq = (
+                self.fuse_quant
+                and m <= MOE_FQ_MAX_M
+                and hidden_states.dtype == torch.bfloat16
+            )
+            if fq:
+                # The engine quantizes in-kernel with FlashInfer fp4_quantize's exact math
+                # (sf_vec 16, E4M3 scales, linear layout, global scale = input_scale_quant[0]).
+                x_bf16 = hidden_states.contiguous()
+                gscale = layer.w13_input_scale_quant
+                if gscale.dtype != torch.float32 or not gscale.is_contiguous():
+                    gscale = gscale.float().contiguous()
+                x_ptr = Int64(x_bf16.data_ptr())
+                xs_ptr = Int64(gscale.data_ptr())
+            else:
+                # Quantize BF16 hidden_states -> linear-layout NVFP4 (exact FlashInfer TRT-LLM match)
+                x_fp4, x_sf = quantize_hidden_states_fp4(
+                    hidden_states, layer.w13_input_scale_quant
+                )
+                x_fp4_u8 = x_fp4.view(torch.uint8).contiguous()
+                x_sf_u8 = x_sf.view(torch.uint8).contiguous()
+                x_ptr = Int64(x_fp4_u8.data_ptr())
+                xs_ptr = Int64(x_sf_u8.data_ptr())
+
+            out_slice = self.out_fp32[:m]
+            fp = self.fast_pack and m <= MOE_FP_MAX_M
+            early_fc1 = False
+
+            if topk_ids is not None and topk_weights is not None:
+                ids_arg = topk_ids.to(torch.int32).contiguous()
+                wts_arg = topk_weights.to(torch.float32)
+                if routed_scaling_factor != 1.0:
+                    wts_arg = wts_arg * float(routed_scaling_factor)
+                wts_arg = wts_arg.contiguous()
+                eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp)
+                if self.union_stats is not None:
+                    self.union_stats.record(ids_arg, m)
+                if self.union_dump is not None:
+                    self.union_dump.record(ids_arg, m, layer)
+                id_ptr = Int64(ids_arg.data_ptr())
+                wt_ptr = Int64(wts_arg.data_ptr())
+            elif fused_gate is not None:
+                # H54: router GEMM + top-8 in one launch (bitwise = tiny_gemm_bf16 + MoeRouteTop8_Flash);
+                # it releases its dependents after its own wait, so the XPRE engine may read x early.
+                # fused_gate=True: launch_router_fused already ran on this stream (before the shared fork).
+                if fused_gate is not True:
+                    self.launch_router_fused(
+                        fused_gate, hidden_states, routing_bias, routed_scaling_factor,
+                        shared_experts=shared_experts if inter == 2048 // agentx.C1_TP else None,
+                    )
+                xp = self.xpre and fq and fp
+                early_fc1 = self._early_fc1_serves(inter, m, xp)
+                eng = self._get_engine(
+                    inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
+                    early_fc1=early_fc1,
+                )
+                if early_fc1 and not getattr(self, "_h54_m6_dispatch_logged", False):
+                    if agentx.TP4_C1:
+                        logger.info("H54 TP4 M6 expert dispatch xdb_q6_pf4_sf (%d clusters, h127=%d)",
+                                    self.nclusters, self.early_fc1_h127)
+                    elif agentx.TP8_C1:
+                        logger.info("H54 TP%d M6 expert dispatch %s (%d clusters, h127=%d)",
+                                    2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "row0",
+                                    self.nclusters, self.early_fc1_h127)
+                    else:
+                        logger.info("H54 TP%d M6 expert dispatch %s (%d clusters, h127=%d)",
+                                    2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "i128_slotsdense",
+                                    self.nclusters, self.early_fc1_h127)
+                    self._h54_m6_dispatch_logged = True
+                if self.union_stats is not None:
+                    self.union_stats.record(self.ids_buf, m)
+                if self.union_dump is not None:
+                    self.union_dump.record(self.ids_buf, m, layer)
+                id_ptr = Int64(self.ids_buf.data_ptr())
+                wt_ptr = Int64(self.wts_buf.data_ptr())
+            else:
+                assert router_logits is not None and routing_bias is not None
+                logits_c = router_logits.contiguous()
+                bias_c = routing_bias.contiguous()
+                lb = logits_c.dtype == torch.bfloat16
+                bb = bias_c.dtype == torch.bfloat16
+                if m <= self.fused_route_max_m:
+                    # In-SMEM fused top-8 routing (zero routing launch!). Exact w.r.t. the standalone
+                    # path below: both call routing.top8_rows_288 on the same logits/bias loads with
+                    # the same routing_sigmoid / routing_key / routing_weight PTX; the standalone
+                    # kernel's FP32 global round-trip of ids/weights is lossless, and pack_in_smem
+                    # reads the same (ids, weights) pairs from SMEM instead of global memory.
+                    eng = self._get_engine(inter, qa, swiglu_limit, True, lb, bb, fq)
+                    id_ptr = Int64(logits_c.data_ptr())
+                    wt_ptr = Int64(bias_c.data_ptr())
+                else:
+                    # PDL-overlapped standalone MoeRouteTop8_Flash
+                    xp = self.xpre and fq and fp
+                    r_fn = self._get_route(lb, bb, xp)
+                    r_fn(
+                        Int64(logits_c.data_ptr()),
+                        Int64(bias_c.data_ptr()),
+                        Float32(routed_scaling_factor),
+                        Int64(self.ids_buf.data_ptr()),
+                        Int64(self.wts_buf.data_ptr()),
+                        Int32(m),
+                        cstr,
+                    )
+                    eng = self._get_engine(inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp)
+                    if self.union_stats is not None:
+                        self.union_stats.record(self.ids_buf, m)
+                    if self.union_dump is not None:
+                        self.union_dump.record(self.ids_buf, m, layer)
+                    id_ptr = Int64(self.ids_buf.data_ptr())
+                    wt_ptr = Int64(self.wts_buf.data_ptr())
+
+            eng(
+                Int64(layer.w13_weight.data.data_ptr()),
+                x_ptr,
+                xs_ptr,
+                id_ptr,
+                wt_ptr,
+                Int64(layer.g1_alphas.data.data_ptr()),
+                Int64(layer.g2_alphas.data.data_ptr()),
+                Int64(prepared.w2_input_scale_quant.data_ptr()),
+                Float32(routed_scaling_factor),
+                Int32(m),
+                Int64(out_slice.data_ptr()),
+                Int64(layer.w13_weight_scale.data.data_ptr()),
+                Int64(prepared.fc2_records.data_ptr()),
+                Int32(self.nclusters),
+                cstr,
+            )
+            if early_fc1:
+                agentx.log_dispatch_once(
+                    "h54_early_fc1", __file__, inter=inter, rows=m, qa=qa, clusters=self.nclusters,
+                )
+            if self.union_dump is not None:
+                self.union_dump.snap(layer, 4 * self.nclusters)
+            return out_slice
 
     def finalize_fp32_to_bf16(
         self,
@@ -1134,11 +1470,19 @@ def prepare_nvfp4_moe_layer(layer, quant_method) -> bool:
             f"got {padded_h!r}"
         )
     inter = int(getattr(layer, "intermediate_size_per_partition", 0) or 0)
-    if inter not in (256, 512, 1024):
-        raise ValueError(
-            f"Nvfp4MoeSmallM_Flash requires intermediate_size_per_partition in "
-            f"(256, 512, 1024), got {inter}"
-        )
+    if agentx.TP16_C1:
+        allow_i128 = inter == 128 and _env_flag("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_MOE_EARLY_TP16")
+        if not allow_i128 and inter not in (256, 512, 1024):
+            raise ValueError(
+                f"Nvfp4MoeSmallM_Flash requires intermediate_size_per_partition in "
+                f"(256, 512, 1024), got {inter}"
+            )
+    else:
+        if inter not in (256, 512, 1024):
+            raise ValueError(
+                f"Nvfp4MoeSmallM_Flash requires intermediate_size_per_partition in "
+                f"(256, 512, 1024), got {inter}"
+            )
 
     w2_in_q = getattr(layer, "w2_input_scale_quant", None)
     if w2_in_q is None:

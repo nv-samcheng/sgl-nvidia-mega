@@ -24,6 +24,7 @@ from sglang.kernels.plugin_kernels.nvidia.spec import (
     Step,
 )
 
+from sgl_nvidia_mega import agentx
 from sgl_nvidia_mega.glm5_next import DRAFT_ARCHITECTURE, MODEL_TYPE
 from sgl_nvidia_mega.glm5_next import spec as target
 from sgl_nvidia_mega.glm5_next.runtime import active_slots, hooks
@@ -208,6 +209,7 @@ def _is_rank0() -> bool:
 
 
 def _build(model, hf_config, ctx) -> BuiltGlm5NextDraft:
+    agentx.check_profile()
     draft_on = "draft" in active_slots()
     if draft_on:
         inner = getattr(model, "model", None)
@@ -224,6 +226,10 @@ def _build(model, hf_config, ctx) -> BuiltGlm5NextDraft:
             if row_select:
                 hooks.register_draft_rowselect_boundary(attn_boundary)
             hooks.install_draft_hooks()
+            agentx.log_dispatch_once(
+                "draft_build", __file__, sizes=",".join(map(str, sorted(target.TP_SIZES))),
+                row_parallel=row_parallel, row_select=row_select,
+            )
             if _is_rank0():
                 logger.info(
                     "NVIDIA megakernel: GLM-5.3-Flash draft active: "

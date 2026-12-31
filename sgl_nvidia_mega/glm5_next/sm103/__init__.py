@@ -13,6 +13,7 @@ from typing import Optional, Sequence
 
 import torch
 
+from sgl_nvidia_mega import agentx
 from sgl_nvidia_mega.common.jit import cache_dir
 
 __all__ = [
@@ -90,6 +91,10 @@ def load_sm103_cpp_extension(
 
     arch, compute = _resolve_arch(arch_override)
     base = os.environ.get("TORCH_EXTENSIONS_DIR") or str(cache_dir() / "ext_cache")
+    # A TORCH_EXTENSIONS_DIR override bypasses the NVRTC cache root. Give
+    # each profile its own extension, lock and Ninja build directory too.
+    if agentx.EXPLICIT:
+        base = Path(base) / agentx.PROFILE
     build_dir = str(Path(base) / f"{build_subdir}_{arch}")
     Path(build_dir).mkdir(parents=True, exist_ok=True)
 

@@ -10,6 +10,8 @@ cuBLAS wins (for example ``kda_o_proj`` at M >= 17 on TP4 and TP8).
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import os
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -114,7 +116,7 @@ PLAN: Tuple[Entry, ...] = (
             _tgv(30, 30, 26),
             _tgv(31, 32, 1),
         )
-        if os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY", "0") == "1"
+        if not agentx.C1 and os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY", "0") == "1"
         else (_tgv(1, 32, 1),),
     ),
     # TP2 shared expert gate_up projection (2048 x 4096)

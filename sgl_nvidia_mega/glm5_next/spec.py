@@ -10,7 +10,10 @@ Hard precision and numerical invariants enforced by this spec:
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import importlib.util
+import os
 
 from sglang.kernels.plugin_kernels.nvidia.spec import (
     Feature,
@@ -75,6 +78,10 @@ SGLANG_READS = {
 
 API_VERSION = 4
 TP_SIZES = frozenset({2, 4, 8})
+if agentx.TP16_C1:
+    # The NextN draft inherits this set. Keep TP16 experimental and off by default.
+    if os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM5_NEXT_TP16", "0").strip() == "1":
+        TP_SIZES = TP_SIZES | {16}
 ISAS = frozenset({"sm_103"})
 
 SERVER_ARGS = {
@@ -201,7 +208,13 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
-    return _runtime_build(model, ctx)
+    agentx.check_profile()
+    built = _runtime_build(model, ctx)
+    agentx.log_dispatch_once(
+        "target_build", __file__, sizes=",".join(map(str, sorted(TP_SIZES))),
+        **built.prepared_layers,
+    )
+    return built
 
 
 SPEC = MegakernelSpec(

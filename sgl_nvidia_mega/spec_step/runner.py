@@ -35,6 +35,8 @@ regular path; the reason is counted (``/get_server_info``) and logged once.
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import copy
 import dataclasses
 import gc
@@ -499,7 +501,7 @@ def _h137_take():
 
 # H79 (sglang/srt/speculative/h79_glue.py): runtime A/B switch file, and the prelude that also
 # does the mamba-track gather (needs the H44 prelude: H27 host ints + fused input copy).
-_PD_WIDE_STAGE = os.environ.get("SGLANG_OPT_SPEC_PD_WIDE_STAGE") == "1"
+_PD_WIDE_STAGE = not agentx.C1 and os.environ.get("SGLANG_OPT_SPEC_PD_WIDE_STAGE") == "1"
 _H79_AB = bool(os.environ.get("SGLANG_OPT_SPEC_AB_SWITCH_FILE", ""))
 # H88 DIAG (sglang/srt/speculative/h88_glue.py): %globaltimer stamps around the step graph.
 _H88_STAMP = os.environ.get("SGLANG_OPT_SPEC_STEP_GRAPH_STAMPS", "").strip().lower() in ("1", "true", "yes", "on")
@@ -1752,6 +1754,10 @@ class EagleStepCudaGraphRunner:
         finally:
             self._live_batch = self._live_grammar_barrier = None
         step.num_replays += 1
+        if step.num_replays == 1:
+            agentx.log_dispatch_once(
+                "step_replay", __file__, simulated=step.sim_accept_len is not None,
+            )
 
         template = step.result
         result = copy.copy(template)

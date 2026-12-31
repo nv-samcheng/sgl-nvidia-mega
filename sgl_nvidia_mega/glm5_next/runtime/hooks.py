@@ -11,7 +11,10 @@ so SGLang module instances are never mutated with private attributes.
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import copy
+from contextvars import ContextVar
 import dataclasses
 import logging
 import os
@@ -187,7 +190,10 @@ SGLANG_READS = {
 
 logger = logging.getLogger(__name__)
 
-_GLM53_DENSE_TP4 = os.getenv("SGLANG_OPT_GLM53_DENSE_TP4", "0") == "1"
+if not agentx.C1:
+    _GLM53_DENSE_TP4 = os.getenv("SGLANG_OPT_GLM53_DENSE_TP4", "0") == "1"
+else:
+    _GLM53_DENSE_M6 = os.getenv("SGLANG_OPT_GLM53_DENSE_M6", "0") == "1"
 
 _INSTALLED_TARGETS: set[str] = set()
 _ACTIVE_SLOTS: set[str] = set()
@@ -608,10 +614,16 @@ def register_moe_flash_module(mlp: Any) -> None:
 
 def register_mhc_layer(layer: Any, mhc_state: Any) -> None:
     _MHC_LAYER_STATES[id(layer)] = mhc_state
-    if _GLM53_DENSE_TP4 and not hasattr(layer.mlp, "experts"):
-        from ..sm103.glm53_dense_act import prepare
+    if not agentx.C1:
+        if _GLM53_DENSE_TP4 and not hasattr(layer.mlp, "experts"):
+            from ..sm103.glm53_dense_act import prepare
 
-        prepare(layer.mlp)
+            prepare(layer.mlp)
+    else:
+        if _GLM53_DENSE_M6 and not hasattr(layer.mlp, "experts"):
+            from ..sm103.glm53_dense_act import prepare
+
+            prepare(layer.mlp)
 
 
 def register_kda_router(linear_attn_module: Any, router: Any) -> None:
@@ -720,14 +732,25 @@ def _launch_mega_moe_fp32(
     from sglang.srt.layers.moe.topk import TopKOutputFormat
 
     if topk_output is _H54_FUSED_ROUTE:
-        return rt.launch_moe_to_fp32(
-            layer=moe_module.experts,
-            hidden_states=hidden_states,
-            router_logits=None,
-            routing_bias=get_routing_bias(moe_module),
-            routed_scaling_factor=float(moe_module.routed_scaling_factor),
-            fused_gate=True if fused_done else moe_module.gate,
-        )
+        if not agentx.C1:
+            return rt.launch_moe_to_fp32(
+                layer=moe_module.experts,
+                hidden_states=hidden_states,
+                router_logits=None,
+                routing_bias=get_routing_bias(moe_module),
+                routed_scaling_factor=float(moe_module.routed_scaling_factor),
+                fused_gate=True if fused_done else moe_module.gate,
+            )
+        else:
+            return rt.launch_moe_to_fp32(
+                layer=moe_module.experts,
+                hidden_states=hidden_states,
+                router_logits=None,
+                routing_bias=get_routing_bias(moe_module),
+                routed_scaling_factor=float(moe_module.routed_scaling_factor),
+                fused_gate=True if fused_done else moe_module.gate,
+                shared_experts=getattr(moe_module, "shared_experts", None),
+            )
     if topk_output.format == TopKOutputFormat.BYPASSED:
         logits = (
             router_logits
@@ -1167,6 +1190,80 @@ def _decoder_layer_handback_reason(
     return None
 
 
+
+if agentx.MULTI_NODE_C1:
+    if agentx.TP8_C1:
+        # The scope binds one persistent projection to the immediately following
+        # mHC exchange. Other consumers of KDA must retain the ordinary send path.
+        @dataclasses.dataclass
+        class _Mcast8:
+            module: Any
+            runtime: Any
+            output: Optional[torch.Tensor] = None
+
+
+        _MCAST8 = ContextVar("_MCAST8", default=None)
+
+
+        def _mcast8_context(layer, rt, rows, batch):
+            if rows != 6 or rt.tp_size != 8 or not rt.tp8_cluster or not rt.use_pdl:
+                return None
+            kp = _KDA_PERSIST.get(id(layer.self_attn))
+            if kp is None or not kp.mcast8_ready or not batch.forward_mode.is_target_verify():
+                return None
+            if not rt.defer_sinkhorn or float(layer.config.hc_eps) != 1.e-6:
+                return None
+            from sglang.srt.runtime_context import get_parallel
+
+            if get_parallel().attn_cp_size != 1 or not rt.ext_cl.kda_mcast8_ready(rt.ring_cl):
+                return None
+            return _Mcast8(layer.self_attn, rt)
+
+
+        def _mcast8_forward(link, kp, x, ops):
+            if link.output is not None:
+                raise RuntimeError("duplicate projection for one mHC consumer")
+            rt = link.runtime
+            handoff = (rt.ext_cl, rt.ring_cl, rt.row_steps_cl)
+            link.output = kp.run(x, **ops, mcast8=handoff)
+            return link.output
+    else:
+        # The scope binds one persistent projection to the immediately following
+        # mHC exchange. Other consumers of KDA must retain the ordinary send path.
+        @dataclasses.dataclass
+        class _Mcast16:
+            module: Any
+            runtime: Any
+            output: Optional[torch.Tensor] = None
+
+
+        _MCAST16 = ContextVar("_MCAST16", default=None)
+
+
+        def _mcast16_context(layer, rt, rows, batch):
+            if rows != 6 or rt.tp_size != 16 or rt.max_m < 6 or not rt.use_pdl:
+                return None
+            kp = _KDA_PERSIST.get(id(layer.self_attn))
+            if kp is None or not kp.mcast16_ready or not batch.forward_mode.is_target_verify():
+                return None
+            if not rt.defer_sinkhorn or float(layer.config.hc_eps) != 1.e-6:
+                return None
+            from sglang.srt.runtime_context import get_parallel
+
+            if get_parallel().attn_cp_size != 1 or not rt.ext.kda_mcast16_ready(rt.ring_id):
+                return None
+            return _Mcast16(layer.self_attn, rt)
+
+
+        def _mcast16_forward(link, kp, x, ops):
+            if link.output is not None:
+                raise RuntimeError("duplicate projection for one mHC consumer")
+            rt = link.runtime
+            handoff = (rt.ext, rt.ring_id, rt.row_steps)
+            link.output = kp.run(x, **ops, mcast16=handoff)
+            return link.output
+
+
 def _around_glm5_next_decoder_layer_forward(
     original,
     self,
@@ -1290,19 +1387,56 @@ def _around_glm5_next_decoder_layer_forward(
             hidden_states, forward_batch, capture=capture_output
         )
 
-    # 2. Attention stage (returns unreduced TP partial).
-    attn_out, topk_indices = self._run_attn(
-        positions=positions,
-        hidden_states=hidden_states,
-        forward_batch=forward_batch,
-        zero_allocator=zero_allocator,
-        input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
-        prev_topk_indices=prev_topk_indices,
-    )
+    if agentx.TP8_C1:
+        # 2. Attention stage (returns unreduced TP partial).
+        link = _mcast8_context(self, rt, num_rows, forward_batch)
+        token = _MCAST8.set(link)
+        try:
+            attn_out, topk_indices = self._run_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+                prev_topk_indices=prev_topk_indices,
+            )
+        finally:
+            _MCAST8.reset(token)
+    elif agentx.TP16_C1:
+        # 2. Attention stage (returns unreduced TP partial).
+        link = _mcast16_context(self, rt, num_rows, forward_batch)
+        token = _MCAST16.set(link)
+        try:
+            attn_out, topk_indices = self._run_attn(
+                positions=positions,
+                hidden_states=hidden_states,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+                prev_topk_indices=prev_topk_indices,
+            )
+        finally:
+            _MCAST16.reset(token)
+    else:
+        # 2. Attention stage (returns unreduced TP partial).
+        attn_out, topk_indices = self._run_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            zero_allocator=zero_allocator,
+            input_on_attn_tp_slices=self.attn_boundary.input_on_attn_tp_slices,
+            prev_topk_indices=prev_topk_indices,
+        )
     get_attn_tp_context().clear_attn_inputs()
 
     # 3. Attn(L) -> FFN(L) boundary.
     attn_local = attn_out.partial if hasattr(attn_out, "partial") else attn_out
+    if agentx.MULTI_NODE_C1:
+        if link is not None and link.output is not None and link.output is not attn_local:
+            if agentx.TP8_C1:
+                raise RuntimeError("TP8 KDA output reordered before multicast consumer")
+            else:
+                raise RuntimeError("TP16 KDA output reordered before multicast consumer")
     _pf_issue(self, "ffn", num_rows)
     x_normed, residual_out, next_comb, next_post = rt.run_ar_mhc(
         x_local=attn_local,
@@ -1320,6 +1454,11 @@ def _around_glm5_next_decoder_layer_forward(
         # The terminal layer's FFN boundary is finished by SGLang (hc_post on h_res): keep it final.
         next_comb_raw_ok=not bool(self.ffn_boundary.plan.terminal),
     )
+    if agentx.MULTI_NODE_C1 and link is not None and link.output is not None:
+        agentx.log_dispatch_once(
+            "armhc_tp8_relay" if agentx.TP8_C1 else "armhc_tp16_relay",
+            __file__, rows=num_rows, tp=rt.tp_size,
+        )
     _record_invocation("oneshot_ar_mhc")
     my_mhc_state.h_res = next_comb
     my_mhc_state.h_post = next_post
@@ -1330,15 +1469,26 @@ def _around_glm5_next_decoder_layer_forward(
     mlp_alloc = gemm_output_zero_allocator if hasattr(self.mlp, "experts") else None
     with get_forward().scoped(defer_moe_finalize=not is_last):
         mlp_out = None
-        if (
-            _GLM53_DENSE_TP4 and num_rows in (6, 12, 18, 24, 30) and not hasattr(self.mlp, "experts")
-            and forward_batch.forward_mode.is_target_verify() and not get_forward().sp_active
-        ):
-            from ..sm103.glm53_dense_act import try_mlp
+        if not agentx.C1:
+            if (
+                _GLM53_DENSE_TP4 and num_rows in (6, 12, 18, 24, 30) and not hasattr(self.mlp, "experts")
+                and forward_batch.forward_mode.is_target_verify() and not get_forward().sp_active
+            ):
+                from ..sm103.glm53_dense_act import try_mlp
 
-            mlp_out = try_mlp(self.mlp, x_normed)
-            if mlp_out is not None:
-                _record_invocation("dense_tp4")
+                mlp_out = try_mlp(self.mlp, x_normed)
+                if mlp_out is not None:
+                    _record_invocation("dense_tp4")
+        else:
+            if (
+                _GLM53_DENSE_M6 and num_rows == 6 and not hasattr(self.mlp, "experts")
+                and forward_batch.forward_mode.is_target_verify() and not get_forward().sp_active
+            ):
+                from ..sm103.glm53_dense_act import try_mlp
+
+                mlp_out = try_mlp(self.mlp, x_normed)
+                if mlp_out is not None:
+                    _record_invocation("dense_m6")
         if mlp_out is None:
             mlp_out = self.mlp(x_normed, forward_batch, mlp_alloc)
 
@@ -1588,6 +1738,10 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     gathered_rows = hidden_states.shape[0]
     x = cp_interleave_to_sequence_order(hidden_states, forward_batch)
     ops, reason = _kda_persist_operands(lin, module.attn, forward_batch, int(x.shape[0]))
+    if agentx.TP16_C1:
+        # TP16 builds the four-head persistent kernel only at verify width six.
+        if reason is None and kp.heads == 4 and int(x.shape[0]) != 6:
+            reason = "persist:four_heads_require_six_rows"
     if reason is None and not x.is_contiguous():
         reason = "persist:x_not_contiguous"
     if reason is None and not kp.ready(int(x.shape[0])) and (torch.cuda.is_current_stream_capturing() or int(x.shape[0]) > 6):
@@ -1606,7 +1760,20 @@ def _kda_persist_forward(module: Any, kp: Any, hidden_states: torch.Tensor, forw
     elif _KDA_PERSIST_BCHECK:
         y = _kda_persist_bcheck(module, kp, x, ops)
     else:
-        y = kp.run(x, **ops)
+        if agentx.TP8_C1:
+            link = _MCAST8.get()
+            if link is not None and link.module is module:
+                y = _mcast8_forward(link, kp, x, ops)
+            else:
+                y = kp.run(x, **ops)
+        elif agentx.TP16_C1:
+            link = _MCAST16.get()
+            if link is not None and link.module is module:
+                y = _mcast16_forward(link, kp, x, ops)
+            else:
+                y = kp.run(x, **ops)
+        else:
+            y = kp.run(x, **ops)
     _record_invocation("kda_persist")
     return cp_sequence_to_interleave_order(y, forward_batch, gathered_rows)
 
@@ -2083,23 +2250,25 @@ def _around_bf16_low_m_autotune(
     return original(x, weight, bias, out)
 
 
-_REPORTED_LM_HEAD_TACTICS: set[int] = set()
+if not agentx.C1:
+    _REPORTED_LM_HEAD_TACTICS: set[int] = set()
 
 
 def _around_pick_tactic(original, m: int, n: int, k: int) -> int:
     if "gemm_tgv" in _ACTIVE_SLOTS and _GEMM_PLAN is not None:
         tactic = _GEMM_PLAN.tgv_tactic(m, n, k)
         if tactic is not None:
-            if (
-                n == 38720
-                and k == 4096
-                and m in (18, 24, 30)
-                and m not in _REPORTED_LM_HEAD_TACTICS
-                and os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY") == "1"
-                and torch.cuda.is_current_stream_capturing()
-            ):
-                _REPORTED_LM_HEAD_TACTICS.add(m)
-                logger.info("GLM TP4 LM head capture rows=%s TGV=%s", m, tactic)
+            if not agentx.C1:
+                if (
+                    n == 38720
+                    and k == 4096
+                    and m in (18, 24, 30)
+                    and m not in _REPORTED_LM_HEAD_TACTICS
+                    and os.environ.get("SGLANG_NVIDIA_MEGA_LM_HEAD_TGV_VERIFY") == "1"
+                    and torch.cuda.is_current_stream_capturing()
+                ):
+                    _REPORTED_LM_HEAD_TACTICS.add(m)
+                    logger.info("GLM TP4 LM head capture rows=%s TGV=%s", m, tactic)
             return tactic
     return original(m, n, k)
 
@@ -2314,25 +2483,44 @@ def _around_stage_boundary_finish(
             # At the TP4 stage boundary partials can arrive as plain tensors.
             plain = isinstance(hidden_states, torch.Tensor)
             part = hidden_states if plain else getattr(hidden_states, "partial", None)
-            if (
-                _H124_ROWSEL
-                and isinstance(part, torch.Tensor)
-                and (not plain or (
-                    1 <= sel.numel() <= 5 and part.shape == (6 * sel.numel(), 4096)
-                ))
-                and sel.numel() < part.shape[0]
-                and rs is not None
-                and isinstance(rs.residual, torch.Tensor)
-                and rs.residual.shape[0] == part.shape[0]
-            ):
-                from sgl_nvidia_mega.glm5_next.sm103.draft.h124_rowsel import gather_rows2
+            if not agentx.C1:
+                if (
+                    _H124_ROWSEL
+                    and isinstance(part, torch.Tensor)
+                    and (not plain or (
+                        1 <= sel.numel() <= 5 and part.shape == (6 * sel.numel(), 4096)
+                    ))
+                    and sel.numel() < part.shape[0]
+                    and rs is not None
+                    and isinstance(rs.residual, torch.Tensor)
+                    and rs.residual.shape[0] == part.shape[0]
+                ):
+                    from sgl_nvidia_mega.glm5_next.sm103.draft.h124_rowsel import gather_rows2
 
-                got = gather_rows2(part, rs.residual, sel)
-                if got is not None:
-                    hidden_states = got[0] if plain else dataclasses.replace(hidden_states, partial=got[0])
-                    rs.residual = got[1]
-                    _record_invocation("draft_rowselect")
-                    return original(self, hidden_states, forward_batch, *args, **kwargs)
+                    got = gather_rows2(part, rs.residual, sel)
+                    if got is not None:
+                        hidden_states = got[0] if plain else dataclasses.replace(hidden_states, partial=got[0])
+                        rs.residual = got[1]
+                        _record_invocation("draft_rowselect")
+                        return original(self, hidden_states, forward_batch, *args, **kwargs)
+            else:
+                if (
+                    _H124_ROWSEL
+                    and isinstance(part, torch.Tensor)
+                    and (not plain or (part.shape == (6, 4096) and sel.shape == (1,)))
+                    and sel.numel() < part.shape[0]
+                    and rs is not None
+                    and isinstance(rs.residual, torch.Tensor)
+                    and rs.residual.shape[0] == part.shape[0]
+                ):
+                    from sgl_nvidia_mega.glm5_next.sm103.draft.h124_rowsel import gather_rows2
+
+                    got = gather_rows2(part, rs.residual, sel)
+                    if got is not None:
+                        hidden_states = got[0] if plain else dataclasses.replace(hidden_states, partial=got[0])
+                        rs.residual = got[1]
+                        _record_invocation("draft_rowselect")
+                        return original(self, hidden_states, forward_batch, *args, **kwargs)
             if (
                 isinstance(hidden_states, torch.Tensor)
                 and sel.numel() < hidden_states.shape[0]

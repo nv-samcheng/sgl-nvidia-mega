@@ -56,6 +56,7 @@ __device__ __forceinline__ U32 receive(const U64* p, U32 epoch, U64 start) {
 extern "C" __global__ void __launch_bounds__(kThreads)
 glm_tp4_fast_top1(const uint4* logits, U32* tickets, U64* p0, U64* p1, U64* p2, U64* p3,
                    int rank, float* probability, long long* token, long long* position,
+#if GLM53_C1_TP == 0
                    long long* draft_column
 #if DRAFT_ROWS
                    , int draft_stride
@@ -77,6 +78,9 @@ glm_tp4_fast_top1(const uint4* logits, U32* tickets, U64* p0, U64* p1, U64* p2, 
   position += row;
   draft_column += row * draft_stride;
 #endif
+#else
+                   long long* draft_column) {
+#endif  // GLM53_C1_TP
   __shared__ U32 best[kThreads / 32];
   const int tid = threadIdx.x;
   const int lane = tid % 32;

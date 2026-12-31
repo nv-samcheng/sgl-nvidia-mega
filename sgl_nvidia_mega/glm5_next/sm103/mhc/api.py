@@ -13,6 +13,8 @@ fused with single-pass SM103 4-stream mHC boundary and:
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import logging
 import os
 import weakref
@@ -57,7 +59,7 @@ def _deadline_ns(deadline_s: float) -> int:
 
 
 def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None):
-    flags = ["--use_fast_math"]
+    flags = [agentx.CUDA_FLAG, "--use_fast_math"]
     # opt/ar-mhc: SGLANG_NVIDIA_MEGA_ARMHC_PROF=1 builds a separate, phase-instrumented copy (benchmarks only).
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PROF", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_PROF")
@@ -117,7 +119,7 @@ def load_oneshot_mnnvl_tp8_extension(arch_override: Optional[str] = None):
 def _alloc_mnnvl_symmetric_buffer(
     nbytes: int, tp_group, device: torch.device
 ) -> Tuple[str, List[int], int, object]:
-    """Allocate 8-rank cross-tray MNNVL symmetric buffer with multicast mapping."""
+    """Allocate a cross-tray MNNVL symmetric buffer with multicast mapping."""
     world_size = int(tp_group.world_size)
     rank = int(tp_group.rank_in_group)
     err_symm = None
@@ -157,6 +159,13 @@ def _pick_splits_k_tp8(m: int) -> int:
     return 4
 
 
+if agentx.TP16_C1:
+    def _mhc_tp_supported(size: int) -> bool:
+        return size in (2, 4, 8) or (
+            size == 16 and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP16_CLUSTER") == "1"
+        )
+
+
 class OneshotArMhcRuntime:
     """Singleton per-rank ring and scratch buffers for fused 1-shot AR + mHC (TP2/TP4 IPC & TP8 MNNVL)."""
 
@@ -192,77 +201,152 @@ class OneshotArMhcRuntime:
         self.row_steps_cl = None
         self.ring_cl = 1
 
-        if self.tp_size not in (2, 4, 8):
-            raise ValueError(
-                f"oneshot_ar_mhc requires TP2, TP4, or TP8, got TP{self.tp_size}"
-            )
+        if agentx.TP16_C1:
+            if not _mhc_tp_supported(self.tp_size):
+                raise ValueError(
+                    f"oneshot_ar_mhc requires TP2, TP4, TP8, or opted-in TP16, got TP{self.tp_size}"
+                )
 
-        if self.is_tp8:
-            self.ext = load_oneshot_mnnvl_tp8_extension()
-            nbytes = int(self.ext.ring_bytes_required(self.max_m))
-            backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(
-                nbytes, tp_group, self.device
-            )
-            self._symm_keepalive = keepalive
-            self.tp8_backend = backend
-            # Prefer MCAST_1SHOT when NVSwitch multicast is mapped; select UNICAST_1SHOT explicitly otherwise.
-            if mcast_ptr == 0:
-                if self.tp_rank == 0:
-                    logger.info(
-                        "oneshot_ar_mhc TP8: multicast_ptr==0 on %s, using UNICAST_1SHOT",
-                        backend,
-                    )
-                self.tp8_mode = 1
+            if self.tp_size == 16:
+                self._init_tp16(tp_group)
+            elif self.is_tp8:
+                self.ext = load_oneshot_mnnvl_tp8_extension()
+                nbytes = int(self.ext.ring_bytes_required(self.max_m))
+                backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(
+                    nbytes, tp_group, self.device
+                )
+                self._symm_keepalive = keepalive
+                self.tp8_backend = backend
+                # Prefer MCAST_1SHOT when NVSwitch multicast is mapped; select UNICAST_1SHOT explicitly otherwise.
+                if mcast_ptr == 0:
+                    if self.tp_rank == 0:
+                        logger.info(
+                            "oneshot_ar_mhc TP8: multicast_ptr==0 on %s, using UNICAST_1SHOT",
+                            backend,
+                        )
+                    self.tp8_mode = 1
+                else:
+                    self.tp8_mode = 0
+                self.ext.init_mnnvl_ring(
+                    self.ring_id,
+                    self.tp_rank,
+                    self.max_m,
+                    peer_ptrs,
+                    mcast_ptr,
+                )
+                # Barrier after sentinel fill so no peer pushes before all 8 rings are armed.
+                dist.barrier(group=tp_group.cpu_group)
+                if (os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in ("", "0")
+                        and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0")):
+                    self._init_tp8_cluster(tp_group)
             else:
-                self.tp8_mode = 0
-            self.ext.init_mnnvl_ring(
-                self.ring_id,
-                self.tp_rank,
-                self.max_m,
-                peer_ptrs,
-                mcast_ptr,
-            )
-            # Barrier after sentinel fill so no peer pushes before all 8 rings are armed.
-            dist.barrier(group=tp_group.cpu_group)
-            if (os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in ("", "0")
-                    and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0")):
-                self._init_tp8_cluster(tp_group)
+                self.ext = load_oneshot_ar_mhc_extension()
+                local_handle = self.ext.alloc_ipc_ring_buf(
+                    self.ring_id, self.tp_size, self.max_m
+                )
+                local_bytes = local_handle.cpu().numpy().tobytes()
+                gathered_bytes = [None] * self.tp_size
+                dist.all_gather_object(
+                    gathered_bytes, local_bytes, group=tp_group.cpu_group
+                )
+                all_handles = [
+                    torch.frombuffer(bytearray(b), dtype=torch.uint8).clone()
+                    for b in gathered_bytes
+                ]
+                self.ext.init_ipc_ring(
+                    self.ring_id,
+                    self.tp_rank,
+                    self.tp_size,
+                    self.max_m,
+                    all_handles,
+                )
+                dist.barrier(group=tp_group.cpu_group)
+                # opt/ar-mhc: 16-CTA cluster AR+mHC kernel (default off). Prepare it here, outside
+                # CUDA-graph capture (sets the non-portable cluster-size attribute, checks occupancy).
+                if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0"):
+                    cl = self.ext.set_ar_mhc_cluster_mode(-1, -1, -1, self.tp_size)
+                    if self.tp_rank == 0:
+                        logger.info(
+                            "oneshot_ar_mhc cluster path: enabled=%d flags=%d max_m=%d max_active_clusters=%d",
+                            *cl,
+                        )
+                        # H35: multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
+                        rp = self.ext.set_ar_mhc_cluster_rpc(-1)
+                        logger.info(
+                            "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
+                        )
         else:
-            self.ext = load_oneshot_ar_mhc_extension()
-            local_handle = self.ext.alloc_ipc_ring_buf(
-                self.ring_id, self.tp_size, self.max_m
-            )
-            local_bytes = local_handle.cpu().numpy().tobytes()
-            gathered_bytes = [None] * self.tp_size
-            dist.all_gather_object(
-                gathered_bytes, local_bytes, group=tp_group.cpu_group
-            )
-            all_handles = [
-                torch.frombuffer(bytearray(b), dtype=torch.uint8).clone()
-                for b in gathered_bytes
-            ]
-            self.ext.init_ipc_ring(
-                self.ring_id,
-                self.tp_rank,
-                self.tp_size,
-                self.max_m,
-                all_handles,
-            )
-            dist.barrier(group=tp_group.cpu_group)
-            # opt/ar-mhc: 16-CTA cluster AR+mHC kernel (default off). Prepare it here, outside
-            # CUDA-graph capture (sets the non-portable cluster-size attribute, checks occupancy).
-            if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0"):
-                cl = self.ext.set_ar_mhc_cluster_mode(-1, -1, -1, self.tp_size)
-                if self.tp_rank == 0:
-                    logger.info(
-                        "oneshot_ar_mhc cluster path: enabled=%d flags=%d max_m=%d max_active_clusters=%d",
-                        *cl,
-                    )
-                    # H35: multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
-                    rp = self.ext.set_ar_mhc_cluster_rpc(-1)
-                    logger.info(
-                        "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
-                    )
+            if self.tp_size not in (2, 4, 8):
+                raise ValueError(
+                    f"oneshot_ar_mhc requires TP2, TP4, or TP8, got TP{self.tp_size}"
+                )
+
+            if self.is_tp8:
+                self.ext = load_oneshot_mnnvl_tp8_extension()
+                nbytes = int(self.ext.ring_bytes_required(self.max_m))
+                backend, peer_ptrs, mcast_ptr, keepalive = _alloc_mnnvl_symmetric_buffer(
+                    nbytes, tp_group, self.device
+                )
+                self._symm_keepalive = keepalive
+                self.tp8_backend = backend
+                # Prefer MCAST_1SHOT when NVSwitch multicast is mapped; select UNICAST_1SHOT explicitly otherwise.
+                if mcast_ptr == 0:
+                    if self.tp_rank == 0:
+                        logger.info(
+                            "oneshot_ar_mhc TP8: multicast_ptr==0 on %s, using UNICAST_1SHOT",
+                            backend,
+                        )
+                    self.tp8_mode = 1
+                else:
+                    self.tp8_mode = 0
+                self.ext.init_mnnvl_ring(
+                    self.ring_id,
+                    self.tp_rank,
+                    self.max_m,
+                    peer_ptrs,
+                    mcast_ptr,
+                )
+                # Barrier after sentinel fill so no peer pushes before all 8 rings are armed.
+                dist.barrier(group=tp_group.cpu_group)
+                if (os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_CLUSTER", "0") not in ("", "0")
+                        and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0")):
+                    self._init_tp8_cluster(tp_group)
+            else:
+                self.ext = load_oneshot_ar_mhc_extension()
+                local_handle = self.ext.alloc_ipc_ring_buf(
+                    self.ring_id, self.tp_size, self.max_m
+                )
+                local_bytes = local_handle.cpu().numpy().tobytes()
+                gathered_bytes = [None] * self.tp_size
+                dist.all_gather_object(
+                    gathered_bytes, local_bytes, group=tp_group.cpu_group
+                )
+                all_handles = [
+                    torch.frombuffer(bytearray(b), dtype=torch.uint8).clone()
+                    for b in gathered_bytes
+                ]
+                self.ext.init_ipc_ring(
+                    self.ring_id,
+                    self.tp_rank,
+                    self.tp_size,
+                    self.max_m,
+                    all_handles,
+                )
+                dist.barrier(group=tp_group.cpu_group)
+                # opt/ar-mhc: 16-CTA cluster AR+mHC kernel (default off). Prepare it here, outside
+                # CUDA-graph capture (sets the non-portable cluster-size attribute, checks occupancy).
+                if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER", "0") not in ("", "0"):
+                    cl = self.ext.set_ar_mhc_cluster_mode(-1, -1, -1, self.tp_size)
+                    if self.tp_rank == 0:
+                        logger.info(
+                            "oneshot_ar_mhc cluster path: enabled=%d flags=%d max_m=%d max_active_clusters=%d",
+                            *cl,
+                        )
+                        # H35: multi-row cluster kernel (SGLANG_NVIDIA_MEGA_ARMHC_CLUSTER_RPC_MAX_M, default 0 = off)
+                        rp = self.ext.set_ar_mhc_cluster_rpc(-1)
+                        logger.info(
+                            "oneshot_ar_mhc cluster RPC path: rpc_max_m=%d max_active_rpc=%d", *rp
+                        )
 
         # Static workspace tensors (reused across all layers & CUDA-graph replays).
         self.part_ws = torch.zeros(
@@ -274,23 +358,81 @@ class OneshotArMhcRuntime:
         )
 
         if self.tp_rank == 0:
-            if self.is_tp8:
-                mode_name = "MCAST_1SHOT" if self.tp8_mode == 0 else "UNICAST_1SHOT"
-                logger.info(
-                    "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s, deadline_s=%.3f)",
-                    self.tp8_backend,
-                    mode_name,
-                    self.max_m,
-                    self.use_pdl,
-                    self.deadline_ns * 1e-9,
-                )
+            if agentx.TP16_C1:
+                if self.is_tp8:
+                    mode_name = "MCAST_1SHOT" if self.tp8_mode == 0 else "UNICAST_1SHOT"
+                    logger.info(
+                        "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s, deadline_s=%.3f)",
+                        self.tp8_backend,
+                        mode_name,
+                        self.max_m,
+                        self.use_pdl,
+                        self.deadline_ns * 1e-9,
+                    )
+                elif self.tp_size != 16:
+                    logger.info(
+                        "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s, deadline_s=%.3f)",
+                        self.tp_size,
+                        self.max_m,
+                        self.use_pdl,
+                        self.deadline_ns * 1e-9,
+                    )
             else:
+                if self.is_tp8:
+                    mode_name = "MCAST_1SHOT" if self.tp8_mode == 0 else "UNICAST_1SHOT"
+                    logger.info(
+                        "oneshot_ar_mhc TP8 MNNVL initialized (backend=%s, mode=%s, max_m=%d, pdl=%s, deadline_s=%.3f)",
+                        self.tp8_backend,
+                        mode_name,
+                        self.max_m,
+                        self.use_pdl,
+                        self.deadline_ns * 1e-9,
+                    )
+                else:
+                    logger.info(
+                        "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s, deadline_s=%.3f)",
+                        self.tp_size,
+                        self.max_m,
+                        self.use_pdl,
+                        self.deadline_ns * 1e-9,
+                    )
+
+    if agentx.TP16_C1:
+        def _init_tp16(self, tp_group) -> None:
+            # One multicast domain is required. Only the local and multicast
+            # pointers enter the CUDA extension. A slot stores sixteen sender lanes.
+            if self.device.type != "cuda" or torch.cuda.get_device_capability(self.device) != (10, 3):
+                raise RuntimeError("TP16 mHC requires a GB300 SM103 GPU")
+            self.ext = load_oneshot_ar_mhc_extension()
+            cl = self.ext.set_ar_mhc_cluster_mode(-1, -1, -1, 16)
+            size = int(self.ext.mnnvl16_ring_bytes(8))
+            backend, ptrs, mc, keepalive = _alloc_mnnvl_symmetric_buffer(size, tp_group, self.device)
+            self._symm_keepalive = keepalive
+            local = int(ptrs[self.tp_rank]) if len(ptrs) == 16 else 0
+            required = 518 | (15 << 10)
+            mask = required | 1 | 8 | 16 | 32
+            self.max_m = min(7, self.max_m, int(cl[2]), int(cl[3]))
+            status = (
+                self.tp_rank,
+                int(cl[0]) == 1 and (int(cl[1]) & mask) == required,
+                self.max_m,
+                bool(local and mc and local % 16 == 0 and int(mc) % 16 == 0),
+                backend.split(" ")[0],
+            )
+            stats = [None] * self.tp_size
+            dist.all_gather_object(stats, status, group=tp_group.cpu_group)
+            if not (
+                [x[0] for x in stats] == list(range(16))
+                and all(x[1] and x[2] >= 6 and x[3] for x in stats)
+                and len({(x[2], x[4]) for x in stats}) == 1
+            ):
+                raise RuntimeError(f"TP16 mHC requires matching MCAST mappings and six resident rows on all ranks: {stats}")
+            self.ext.init_mnnvl16_ring(self.ring_id, self.tp_rank, 8, local, int(mc))
+            dist.barrier(group=tp_group.cpu_group)
+            if self.tp_rank == 0:
                 logger.info(
-                    "oneshot_ar_mhc IPC initialized (tp=%d, max_m=%d, pdl=%s, deadline_s=%.3f)",
-                    self.tp_size,
-                    self.max_m,
-                    self.use_pdl,
-                    self.deadline_ns * 1e-9,
+                    "oneshot_ar_mhc TP16 cluster path on=True backend=%s mode=MCAST enabled=%d flags=%d max_m=%d max_active_clusters=%d admitted=%d",
+                    status[4], *cl, self.max_m,
                 )
 
     def _init_tp8_cluster(self, tp_group) -> None:
@@ -674,8 +816,12 @@ def init_oneshot_ar_mhc_runtime(
     _deadline_ns(deadline_s)
     if _RUNTIME is not None:
         return _RUNTIME
-    if tp_group is None or int(tp_group.world_size) not in (2, 4, 8):
-        return None
+    if agentx.TP16_C1:
+        if tp_group is None or not _mhc_tp_supported(int(tp_group.world_size)):
+            return None
+    else:
+        if tp_group is None or int(tp_group.world_size) not in (2, 4, 8):
+            return None
     if not torch.cuda.is_available():
         return None
     major, _ = torch.cuda.get_device_capability()
@@ -710,12 +856,20 @@ def prepare_oneshot_ar_mhc_runtime(
     if is_dp_attention_enabled():
         return None
     parallel = get_parallel()
-    if (
-        parallel.tp_size not in (2, 4, 8)
-        or parallel.pp_size != 1
-        or parallel.attn_cp_size != 1
-    ):
-        return None
+    if agentx.TP16_C1:
+        if (
+            not _mhc_tp_supported(parallel.tp_size)
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+        ):
+            return None
+    else:
+        if (
+            parallel.tp_size not in (2, 4, 8)
+            or parallel.pp_size != 1
+            or parallel.attn_cp_size != 1
+        ):
+            return None
     _RUNTIME = OneshotArMhcRuntime(
         parallel.tp_group,
         deadline_s=deadline_s,

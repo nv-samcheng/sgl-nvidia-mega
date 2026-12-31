@@ -335,7 +335,7 @@ def _environment() -> dict:
 
 # H94: every switch family this package and SGLang read (SGLANG_NVIDIA_MEGA_* and SGLANG_OPT_* were missing,
 # so a factory reading one of them inside could load an entry compiled under another value)
-_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGA", "SGLANG_OPT_", "K31DRAFT_", "MUSE_VR_")
+_SWITCH_PREFIXES = ("SGLANG_NVIDIA_MEGA", "SGLANG_OPT_", "K31DRAFT_", "MUSE_VR_", "SGLANG_GLM53_FLASH_PROFILE")
 
 
 # The switch-keyed cache tag is derived from the switches themselves; keep it out so the keys stay as in v1.

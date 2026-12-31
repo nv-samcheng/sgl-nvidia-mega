@@ -56,9 +56,11 @@ struct Smem {
     Barrier full_kv[kKVStages], empty_kv[kKVStages];
     Barrier full_tmem[2], empty_tmem[2];
     uint32_t tmem_ptr;
+#if GLM53_C1_TP == 0
 #if defined(SGL_GLM_VERIFY_BATCH)
     uint4 batch;
 #endif
+#endif  // GLM53_C1_TP
 };
 
 CUTLASS_DEVICE uint64_t gtimer() {
@@ -185,7 +187,11 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
     auto& smem = *reinterpret_cast<Smem*>(smem_buffer);
     const uint32_t warp_idx = cutlass::canonical_warp_idx_sync();
     const uint32_t lane = ptx::get_lane_idx();
+#if GLM53_C1_TP == 0
     uint32_t cta = blockIdx.x, grid = gridDim.x;
+#else
+    const uint32_t cta = blockIdx.x, grid = gridDim.x;
+#endif  // GLM53_C1_TP
     const bool prewait = flags & 1u;
 #ifdef SGL_GLM_VERIFY_STRIPED
     // 1M real tokens / 4 tokens per pool / 128 keys per tile <= 2048
@@ -223,6 +229,7 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
     }
     if (warp_idx == kAlloc)
         cute::TMEM::Allocator1Sm().allocate(kTmemCols, &smem.tmem_ptr);
+#if GLM53_C1_TP == 0
 #if defined(SGL_GLM_VERIFY_BATCH)
     // The last warp shares the preexisting setup barrier with the MMA and
     // TMA producers. Reserve at least one CTA per request, including an
@@ -268,6 +275,9 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
 #else
     constexpr uint32_t start_row = 0;
 #endif
+#else
+    __syncthreads();
+#endif  // GLM53_C1_TP
     if (st and threadIdx.x == 0) st[1] = gtimer();
 
     constexpr uint32_t kSpecRegs = 56, kMathRegs = 104;
@@ -282,11 +292,15 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
             // Each lane reads one of this CTA's first 32 page IDs. The
             // tail loop below also covers grids smaller than 128 SMs.
             const uint32_t sp = 2 * (cta + (lane >> 1) * grid) + (lane & 1);
+#if GLM53_C1_TP == 0
 #if defined(SGL_GLM_VERIFY_BATCH)
             const uint32_t len = group.w;
 #else
             const uint32_t len = __ldg(context_lens + (kRows - 1));
 #endif
+#else
+            const uint32_t len = __ldg(context_lens + (kRows - 1));
+#endif  // GLM53_C1_TP
             const uint32_t spec = sp < block_table_width ? __ldg(block_table + sp) : 0u;
 #else
             const uint32_t sp = lane < 2 ? 2 * cta + lane : 2 * (cta + grid) + (lane - 2);
@@ -313,8 +327,13 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
             auto load_q = [&]() {
                 if (cute::elect_one_sync()) {
                     tma::copy<kHeadDim, UMMA_N, 0>(&tensor_map_q, &smem.full_q,
+#if GLM53_C1_TP == 0
                                                     reinterpret_cast<cutlass::float_e4m3_t*>(smem.q), 0, start_row * kHeads);
                     tma::copy<kHeads, kRows, 0>(&tensor_map_weights, &smem.full_q, smem.w, 0, start_row);
+#else
+                                                    reinterpret_cast<cutlass::float_e4m3_t*>(smem.q), 0, 0);
+                    tma::copy<kHeads, kRows, 0>(&tensor_map_weights, &smem.full_q, smem.w, 0, 0);
+#endif  // GLM53_C1_TP
                     smem.full_q.arrive_and_expect_tx(kQBytes + kRows * kHeads * 4);
                 }
                 __syncwarp();
@@ -429,11 +448,15 @@ void h109_paged_logits_b1(const uint32_t logits_stride, const uint32_t block_tab
         const uint32_t wg = warp_idx / 4, pair = wg / 2, half = wg % 2;
         const uint32_t key = (warp_idx % 4) * 32 + lane;
         cudaGridDependencySynchronize();
+#if GLM53_C1_TP == 0
 #if defined(SGL_GLM_VERIFY_BATCH)
         const uint32_t len = group.w;
 #else
         const uint32_t len = __ldg(context_lens + (kRows - 1));
 #endif
+#else
+        const uint32_t len = __ldg(context_lens + (kRows - 1));
+#endif  // GLM53_C1_TP
         const uint32_t np = (len + kPage - 1) / kPage;
         bool have_q = false;
         for (uint32_t k = pair; ; k += 2) {

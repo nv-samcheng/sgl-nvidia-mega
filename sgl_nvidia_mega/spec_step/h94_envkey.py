@@ -27,7 +27,7 @@ import os
 
 ENV = "SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE"
 _APPLIED = "SGLANG_NVIDIA_MEGAKERNEL_SWITCH_KEYED_CACHE_TAG"  # starts with ENV, so _EXCLUDED_PREFIXES keeps it out of the hash
-PREFIXES = ("SGLANG_OPT_", "SGLANG_NVIDIA_MEGA", "K31DRAFT_", "MUSE_VR_")
+PREFIXES = ("SGLANG_OPT_", "SGLANG_NVIDIA_MEGA", "K31DRAFT_", "MUSE_VR_", "SGLANG_GLM53_FLASH_PROFILE")
 _EXCLUDED_PREFIXES = (ENV, "SGLANG_OPT_STEP_GRAPH_FAULT_DIAG", "SGLANG_OPT_STEP_GRAPH_FAULT_CANARIES", "SGLANG_OPT_STEP_GRAPH_FAULT_CHECK",
                       "SGLANG_OPT_STEP_GRAPH_FAULT_PERIOD", "SGLANG_OPT_STEP_GRAPH_FAULT_RECAPTURE", "SGLANG_OPT_STEP_GRAPH_FAULT_SYNC",
                       "SGLANG_OPT_STEP_GRAPH_FAULT_MEMHIST", "SGLANG_OPT_STEP_GRAPH_FAULT_HIST", "SGLANG_OPT_STEP_GRAPH_FAULT_SNAP", "SGLANG_OPT_STEP_GRAPH_FAULT_SCAN")
@@ -49,9 +49,16 @@ def switch_hash(environ=None) -> str:
 
 def apply() -> str | None:
     """Idempotent: the first process (the launcher) keys the paths, its children inherit them."""
-    if os.environ.get(_APPLIED):
-        return os.environ[_APPLIED]
-    tag = f"env-{switch_hash()}"
+    from sgl_nvidia_mega import agentx
+
+    agentx.check_profile()
+    inherited = os.environ.get(_APPLIED)
+    # A worker can inherit a launcher cache tag. Never accept a tag that was
+    # minted for a different kernel family, even if the cache roots are shared.
+    prefix = f"env-{agentx.PROFILE}-" if agentx.EXPLICIT else "env-"
+    if inherited and inherited.startswith(prefix):
+        return inherited
+    tag = f"{prefix}{switch_hash()}"
     base = os.environ.get("SGLANG_CACHE_DIR") or os.path.expanduser("~/.cache/sglang")
     os.environ["SGLANG_CACHE_DIR"] = os.path.join(base, tag)
     jit = os.environ.get("SGLANG_JIT_CACHE_DIR") or os.path.expanduser("~/.cache/sglang/jit")

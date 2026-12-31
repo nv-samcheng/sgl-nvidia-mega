@@ -75,7 +75,10 @@ SGLANG_READS = {
 
 def register() -> None:
     """SGLang's plugin loader calls this in every process, before any model is built."""
+    from sgl_nvidia_mega import agentx
     from sgl_nvidia_mega.spec_step import h94_envkey
+
+    agentx.check_profile()
 
     if h94_envkey.enabled():
         # H94: on-disk compile caches keyed by the switch set (a warm server with other switches crashed).
@@ -95,6 +98,13 @@ def register() -> None:
             return
     for architecture, path in SPECS:
         megakernels.register(architecture=architecture, path=path)
+    agentx.log_dispatch_once(
+        "plugin_registered",
+        __file__,
+        cuda_tp=agentx.C1_TP,
+        cache=os.environ.get("SGLANG_CACHE_DIR"),
+        jit=os.environ.get("SGLANG_JIT_CACHE_DIR"),
+    )
     # DeepSeek-V4.1: the KV layout it takes for one-request serving, chosen at
     # argument resolution when the user leaves it unset
     from sgl_nvidia_mega.deepseek_v41 import serving

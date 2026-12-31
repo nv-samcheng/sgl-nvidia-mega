@@ -59,7 +59,10 @@ def nvrtc_version() -> tuple[int, int]:
 def cache_dir() -> Path:
     """Where compiled cubins persist: SGLang's cache directory, as SGLang's JIT kernels."""
     root = os.environ.get("SGLANG_CACHE_DIR") or "~/.cache/sglang"
-    return Path(os.path.expanduser(root)) / "sgl_nvidia_mega"
+    from sgl_nvidia_mega import agentx
+
+    base = Path(os.path.expanduser(root)) / "sgl_nvidia_mega"
+    return base / agentx.PROFILE if agentx.EXPLICIT else base
 
 
 def compile_source(

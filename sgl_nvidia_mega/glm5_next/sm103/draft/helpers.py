@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import logging
 import os
 from typing import Any, Optional
@@ -164,6 +166,14 @@ class RowParallelEhProjModule(torch.nn.Module):
             orig_weight[:, self.col_start : self.col_end].contiguous(),
             requires_grad=False,
         )
+        if agentx.C1:
+            # Keep the original tensor available until H98 has built its static
+            # vocabulary table. Do not change the checkpoint state_dict or K shard.
+            if (
+                self.world_size == 4 and (out_dim, in_dim) == (4096, 8192)
+                and os.getenv("SGLANG_OPT_NEXTN_EH_TABLE") == "1"
+            ):
+                self.h98_full_weight = orig_weight.detach()
         self._fi_tuned: set = set()
 
         indexed = os.environ.get("SGLANG_GLM5_NEXT_INDEXED_EH_TP4", "0")

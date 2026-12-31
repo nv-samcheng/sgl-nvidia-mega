@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 from functools import wraps
 
 import cutlass
@@ -756,3 +758,44 @@ def ld_shared_v4_u32(addr):
 @ptx_op()
 def st_shared_v2(addr, a, b):
     return "st.shared.v2.u32 [$0], {$1, $2};", "r,r,r", (Int32(addr), Uint32(a), Uint32(b))
+
+
+
+if agentx.C1:
+    @ptx_op()
+    def st_async_v2_f32(remote, remote_bar, a, b):
+        code = "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [$0], {$2, $3}, [$1];"
+        return code, "r,r,f,f", (Uint32(remote), Uint32(remote_bar), Float32(a), Float32(b))
+
+
+    @ptx_op((Float32, Float32))
+    def ld_shared_v2_f32(addr):
+        return "ld.shared.v2.f32 {$0, $1}, [$2];", "=f,=f,r", (Int32(addr),)
+
+
+    @ptx_op(Float32)
+    def warp_max_f32(x):
+        return "redux.sync.max.f32 $0, $1, 0xffffffff;", "=f,f", (Float32(x),)
+
+
+    @ptx_arith(Uint32)
+    def e2m1x2(lo, hi):
+        code = (
+            "{ .reg .b8 b; cvt.rn.satfinite.e2m1x2.f32 b, $2, $1; "
+            "mov.b32 $0, {b, b, b, b}; }"
+        )
+        return code, "=r,f,f", (Float32(lo), Float32(hi))
+
+
+    @ptx_op(tuple([Float32] * 6))
+    def tmem_gather6(start, tokens):
+        """Gather active columns of a 128x8 FC1 result. Predicates are warp-uniform."""
+        lines = ["{", ".reg .b32 a<6>;", ".reg .pred live<6>;"]
+        for i in range(6):
+            lines.append(f"setp.ge.s32 live{i}, ${7+i}, 0;")
+            lines.append(f"add.u32 a{i}, $6, ${7+i};")
+            lines.append(f"mov.f32 ${i}, 0f00000000;")
+        for i in range(6):
+            lines.append(f"@live{i} tcgen05.ld.sync.aligned.32x32b.x1.b32 {{${i}}}, [a{i}];")
+        lines.append("tcgen05.wait::ld.sync.aligned; }")
+        return "\n".join(lines), ",".join(["=f"] * 6 + ["r"] * 7), (Uint32(start), *tokens)

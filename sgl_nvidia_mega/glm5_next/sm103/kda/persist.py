@@ -30,6 +30,8 @@ from it only by accumulation order (GEMM split, the chunked form of the recurren
 
 from __future__ import annotations
 
+from sgl_nvidia_mega import agentx
+
 import ctypes
 import functools
 import logging
@@ -67,6 +69,35 @@ typedef unsigned short u16;
 #endif
 // Counters are layer-wide. Every width sharing this layer must use
 // the same ticket protocol, including T=5 eager and T=7 verification.
+#if GLM53_C1_TP == 8
+#if (NH == 8 || NH == 16) && defined(ONE_TICKET) && defined(EXITF2) && !defined(PAIR) && !defined(LON) && !defined(NOTICKET)
+#define SINGLE_TICKET
+#endif
+#ifdef PAIR
+#define NCORE (2 * NH)      /* H90: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
+#elif defined(C32)
+#define NCORE 32
+#elif NH == 8
+#define NCORE 8            /* H80: TP8, one head per core CTA */
+#else
+#define NCORE 16
+#endif
+#elif GLM53_C1_TP == 16
+#if (NH == 4 || NH == 8 || NH == 16) && defined(ONE_TICKET) && defined(EXITF2) && !defined(PAIR) && !defined(LON) && !defined(NOTICKET)
+#define SINGLE_TICKET
+#endif
+#ifdef PAIR
+#define NCORE (2 * NH)      /* H90: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
+#elif defined(C32)
+#define NCORE 32
+#elif NH == 4
+#define NCORE 4
+#elif NH == 8
+#define NCORE 8            /* H80: TP8, one head per core CTA */
+#else
+#define NCORE 16
+#endif
+#else
 #if NH == 16 && defined(ONE_TICKET) && defined(EXITF2) && !defined(PAIR) && !defined(LON) && !defined(NOTICKET)
 #define SINGLE_TICKET
 #endif
@@ -79,6 +110,7 @@ typedef unsigned short u16;
 #else
 #define NCORE 16
 #endif
+#endif  // GLM53_C1_TP
 #ifdef PAIR
 #define HPC 1
 #define HDONE (2 * NH)      /* heads-done units per launch (each pair CTA adds 1) */
@@ -95,7 +127,18 @@ typedef unsigned short u16;
 #define NQKV (3 * DD + NH + 256)
 #define KC 1024
 #define NKC (HID / KC)
+#if GLM53_C1_TP == 16
+#if NH == 4
+#if !defined(HEAD_OUT) || !defined(DUAL_O_PRELOAD) || TT != 6 || !defined(NCTA) || NCTA < 132 || NCTA > 260
+#error "Four-head KDA requires the M6 fused static schedule"
+#endif
+#define NKO 1
+#else
 #define NKO (DD / KC)
+#endif
+#else
+#define NKO (DD / KC)
+#endif  // GLM53_C1_TP
 #ifdef PACKED_AB
 // Per source s store B_ss, A_(s+1)s, B_(s+1)s, ... in reduction order.
 // Column s has 2*(TT-s)-1 entries; the previous columns have s*(2*TT-s).
@@ -108,7 +151,19 @@ typedef unsigned short u16;
 #if NQKV % 16
 /* H80 (NH = 8): NQKV = 3336 is not a multiple of 16: the last tile is half rows past the weight (clamped loads,
    no epilogue); beta / f_a / g_a share tiles (the epilogue is per row). */
+#if GLM53_C1_TP == 16
+#define NINPUT ((NQKV + 15) / 16)
+#if NH == 4
+// Keep one projection per stream CTA, even on the short H4 shape.
+// Excess CTAs read a clamped row and never write projection packets.
+// All eight warps thus retire X through the same reduction barrier.
+#define NTILE (NCTA - NCORE)
+#else
+#define NTILE NINPUT
+#endif
+#else
 #define NTILE ((NQKV + 15) / 16)
+#endif  // GLM53_C1_TP
 #define ROW_OK(r) ((r) < NQKV)
 #define SRC_ROW(r) ((r) < NQKV ? (r) : NQKV - 1)
 #else
@@ -125,9 +180,19 @@ typedef unsigned short u16;
 #define DUAL_O
 #endif
 #ifdef DUAL_O
+#if GLM53_C1_TP == 8
+#if (NH != 8 && NH != 16) || TT != 6 || STAGES != 4 || defined(DYNT) || defined(ASYNCEPI) || defined(PAIR) || defined(LON)
+#error "DUAL_O needs static TP4/TP8 T6 S4 and the shared On TMA"
+#endif
+#elif GLM53_C1_TP == 16
+#if (NH != 4 && NH != 8 && NH != 16) || TT != 6 || STAGES != 4 || defined(DYNT) || defined(ASYNCEPI) || defined(PAIR) || defined(LON)
+#error "DUAL_O needs static TP4/TP8 T6 S4 and the shared On TMA"
+#endif
+#else
 #if NH != 16 || TT != 6 || STAGES != 4 || defined(DYNT) || defined(ASYNCEPI) || defined(PAIR) || defined(LON)
 #error "DUAL_O needs static TP4 T6 S4 and the shared On TMA"
 #endif
+#endif  // GLM53_C1_TP
 #endif
 #define ROW_BETA (3 * DD)
 #define ROW_FA (3 * DD + NH)
@@ -183,10 +248,18 @@ static __device__ __forceinline__ void st_release(int* p, int v) {
 }
 static __device__ __forceinline__ void spin_ge(const int* p, int target) {
 #ifdef SINGLE_TICKET
+#if GLM53_C1_TP >= 8
+  // ctl[32] increments exactly NH times per launch, even for padding.
+#else
   // ctl[32] increments exactly 16 times per launch, even for padding.
+#endif  // GLM53_C1_TP
   // No later generation can start before this one exits. Compare modulo
   // 2^22 launches to match both the ticket cycle and Lamport tags.
+#if GLM53_C1_TP >= 8
+  while ((((u32)ld_acquire(p) ^ (u32)target) & ((NH << 22u) - 1u)) != 0) {
+#else
   while ((((u32)ld_acquire(p) ^ (u32)target) & 0x3ffffffu) != 0) {
+#endif  // GLM53_C1_TP
     // The six-token folded path immediately polls for the next head.
 #ifndef AB_FOLD4
     __nanosleep(32);
@@ -205,6 +278,11 @@ static __device__ __forceinline__ u32 tagw(const float4 v, u32 z0) {
 }
 // Match the scalar PTAG stores, including q rows reused for output. A
 // vector PTX load can otherwise become separate component accesses.
+#if GLM53_C1_TP == 8
+#if defined(VBG) && (!defined(HEAD_OUT) || !defined(PB) || !defined(GOFF) || !defined(FAST_POLL) || VBG != 1)
+#error "VBG requires the fused six-row gate and tagged projection schedule"
+#endif
+#endif  // GLM53_C1_TP
 #ifdef HEAD_OUT
 #define LOAD_PACKET(v, p) do { uint4 _u; \
   asm volatile("{ .reg .b128 x; ld.relaxed.gpu.global.b128 x, [%4]; mov.b128 {%0,%1,%2,%3}, x; }" \
@@ -256,6 +334,43 @@ static __device__ __forceinline__ void ffma2(float& d0, float& d1, float a0, flo
   asm("{ .reg .b64 ra, rb, rd; mov.b64 ra, {%2, %3}; mov.b64 rb, {%4, %5}; mov.b64 rd, {%0, %1}; fma.rn.f32x2 rd, ra, rb, rd; mov.b64 {%0, %1}, rd; }"
       : "+f"(d0), "+f"(d1) : "f"(a0), "f"(a1), "f"(b0), "f"(b1));
 }
+#if GLM53_C1_TP >= 8
+#if defined(FB) || defined(GB)
+#if GLM53_C1_TP == 8
+#if NH != 8 || TT != 6 || !defined(PAR_INIT) || !defined(GOFF) || !defined(SINGLE_TICKET)
+#error "Gate copy needs the local packet6sync schedule"
+#endif
+#else
+#if NH != 4 || TT != 6 || !defined(PAR_INIT) || !defined(GOFF) || !defined(SINGLE_TICKET)
+#error "Gate copy needs the local packet6sync schedule"
+#endif
+#endif  // GLM53_C1_TP
+// PAR_INIT creates four one-arrival full barriers before the CTA role
+// is known. A recurrent CTA never enters the projection stage loop.
+// Barriers 0 and 1 therefore serve F and G copies independently.
+static __device__ __forceinline__ u32 gate_bar(unsigned char* smem, int i) {
+  return smem_u32(smem + STAGES * STB + 2 * 8 * 16 * 8 * 4 + TT * XRS * 2 + i * 8);
+}
+template<int BURST>
+static __device__ __forceinline__ void gate_issue(
+    const u16* src, u16* dst, int h, u32 bar, int lane) {
+  static_assert(BURST == 1 || BURST == 16 || BURST == 128);
+  // 128 copies use the original rows and scatter to the 136-wide
+  // layout. The two bulk cases use the same prepacked weights.
+  constexpr int STRIDE = BURST == 128 ? 128 : WRS;
+  constexpr int BYTES = 128 * STRIDE * 2 / BURST;
+  if (!lane)
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(bar), "r"((u32)(128 * STRIDE * 2)) : "memory");
+  __syncwarp();
+#pragma unroll
+  for (int i = lane; i < BURST; i += 32)
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+                 :: "r"(smem_u32(dst + i * (128 / BURST) * WRS)),
+                    "l"((u64)(src + (h * 128 + i * (128 / BURST)) * STRIDE)), "r"((u32)BYTES), "r"(bar) : "memory");
+}
+#endif
+#endif  // GLM53_C1_TP
 // ---- H90 helpers ----
 static __device__ __forceinline__ float4 ldr4(const float* p) {
   float4 v;
@@ -265,11 +380,31 @@ static __device__ __forceinline__ float4 ldr4(const float* p) {
 static __device__ __forceinline__ u32 ldr_u32(const u32* p) {
   u32 v; asm volatile("ld.relaxed.gpu.global.b32 %0, [%1];" : "=r"(v) : "l"(p) : "memory"); return v;
 }
+#if GLM53_C1_TP == 4
+#if defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
+#if TT != 6 || NH != 16 || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
+#error "TP4 persistent KDA schedule requires the six-token fused build"
+#endif
+#endif
+#elif GLM53_C1_TP == 8
+#if defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
+#if TT != 6 || (NH != 8 && NH != 16) || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
+#error "TP4/TP8 persistent KDA schedule requires the six-token fused build"
+#endif
+#endif
+#elif GLM53_C1_TP == 16
+#if defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
+#if TT != 6 || (NH != 4 && NH != 8 && NH != 16) || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
+#error "TP4/TP8 persistent KDA schedule requires the six-token fused build"
+#endif
+#endif
+#else
 #if defined(ASYNC_F) || defined(ASYNC_G) || defined(F16_GATE) || defined(FAST_POLL) || defined(HEAD_OUT) || defined(BOTH_OUT) || defined(PAR_INIT) || defined(RELEASE_EARLY)
 #if TT != 6 || NH != 16 || STAGES != 4 || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || !defined(AB_FOLD4) || !defined(SINGLE_TICKET) || !defined(GOFF) || !defined(PB) || !defined(COALESCED_GATE)
 #error "TP4 persistent KDA schedule requires the six-token fused build"
 #endif
 #endif
+#endif  // GLM53_C1_TP
 // PB: K tagged float4 rows polled together (all loads in flight at once, then only the stale ones re-read)
 template <int K>
 static __device__ __forceinline__ void poll4(float4 (&v)[K], const float* const (&p)[K], u32 tag) {
@@ -328,8 +463,14 @@ static __device__ __forceinline__ void wait_cl(u32 bar) {
 static __device__ __forceinline__ int tile_of(int o) {
 #if NH % 16
   /* H80: beta + f_a + g_a rows [3*DD, NQKV) first (they share tiles), then k,q per head, then v chunk-major */
+#if GLM53_C1_TP == 16
+  if (o >= NINPUT) return NINPUT;
+  if (o < NINPUT - T_BETA) return T_BETA + o;
+  o -= NINPUT - T_BETA;
+#else
   if (o < NTILE - T_BETA) return T_BETA + o;
   o -= NTILE - T_BETA;
+#endif  // GLM53_C1_TP
   if (o < NH * 16) { int h = o >> 4, r = o & 15; return r < 8 ? (DD / 16) + h * 8 + r : h * 8 + (r - 8); }
   o -= NH * 16;
   { int c = o / NH, h = o % NH; return (2 * DD) / 16 + h * 8 + c; }
@@ -374,6 +515,27 @@ struct Args {
   int* ctl;            // [0] gen, [1] done, [32] heads done
   int NS;
   u64* ts;
+#if GLM53_C1_TP >= 8
+#if GLM53_C1_TP == 8
+#if defined(MCAST8)
+#if TT != 6 || NH != 8 || !defined(HEAD_OUT) || !defined(ONE_TICKET)
+#error "TP8 multicast requires the 6-row persistent packet kernel"
+#endif
+  u32* dest;
+  u64 slot_words;
+  const u32* steps;
+#endif
+#else
+#if defined(MCAST16)
+#if TT != 6 || NH != 4 || !defined(HEAD_OUT) || !defined(ONE_TICKET)
+#error "TP16 multicast requires the 6-row persistent packet kernel"
+#endif
+  u32* dest;
+  u64 slot_words;
+  const u32* steps;
+#endif
+#endif  // GLM53_C1_TP
+#endif  // GLM53_C1_TP
 };
 
 #ifdef HEAD_OUT
@@ -384,7 +546,11 @@ struct Args {
 // Every width including padded launches writes fresh q tags with sign zero
 // to this entire range. A packet left by the previous launch has a distinct
 // generation even when the 22-bit counter wraps. Padded readers bypass P.
+#if GLM53_C1_TP >= 8
+// Each output warp reads channels for its one or two heads and synchronizes before
+#else
 // Each output warp reads channels for its two heads and synchronizes before
+#endif  // GLM53_C1_TP
 // reloading the transposed halfwords in the original tensor-core order.
 #define OTAG (PTAG ^ 0x80000000u)
 static __device__ __forceinline__ uint4 read128(const float* src) {
@@ -399,7 +565,13 @@ static __device__ __forceinline__ void write128(float* dst, u32 x, u32 y, u32 z,
 }
 template<int count>
 static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs, int head, int lane, bool padded) {
+#if GLM53_C1_TP == 8
+  static_assert(TT == 6 && (NH == 8 || NH == 16) && HPC == 1);
+#elif GLM53_C1_TP == 16
+  static_assert(TT == 6 && (NH == 4 || NH == 8 || NH == 16) && HPC == 1);
+#else
   static_assert(TT == 6 && NH == 16 && HPC == 1);
+#endif  // GLM53_C1_TP
   uint4 r[count];
 #pragma unroll
   for (int i = 0; i < count; ++i) r[i] = uint4{};
@@ -425,18 +597,39 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 #pragma unroll
   for (int i = 0; i < count; ++i) {
     const int h = head + (i / 4) * 8, c = lane + 32 * (i % 4);
+#if GLM53_C1_TP == 0
     u16* dst = xs + h * 128 + c;
     constexpr int pitch = DD + 8;
     dst[0] = (u16)r[i].x; dst[pitch] = (u16)(r[i].x >> 16);
     dst[2 * pitch] = (u16)r[i].y; dst[3 * pitch] = (u16)(r[i].y >> 16);
     dst[4 * pitch] = (u16)r[i].z; dst[5 * pitch] = (u16)(r[i].z >> 16);
+#else
+#ifdef O_TRANSPOSE
+    // One naturally aligned record per channel. The tag has served its
+    // purpose, and the last two columns feed the unused MMA columns.
+    const uint4 packet = make_uint4(r[i].x, r[i].y, r[i].z, 0u);
+    ((uint4*)xs)[h * 128 + c] = packet;
+#else
+    u16* dst = xs + h * 128 + c;
+    constexpr int pitch = DD + 8;
+    dst[0] = (u16)r[i].x; dst[pitch] = (u16)(r[i].x >> 16);
+    dst[2 * pitch] = (u16)r[i].y; dst[3 * pitch] = (u16)(r[i].y >> 16);
+    dst[4 * pitch] = (u16)r[i].z; dst[5 * pitch] = (u16)(r[i].z >> 16);
+#endif
+#endif  // GLM53_C1_TP
   }
   __syncwarp();
 }
 #endif
 #ifdef DUAL_O
+#if GLM53_C1_TP >= 8
+// S4: after ntl complete four-slot projection passes, the output tiles
+// occupy NKO consecutive slots each, starting at 0 and NKO. TP8 has
+// one 1024-column chunk per tile, TP4 two. There is no producer reuse.
+#else
 // S4, K=2048: tile 0 occupies slots 0,1 and tile 1 occupies 2,3. The
 // producer stops after those slots, so no more empty arrivals are needed.
+#endif  // GLM53_C1_TP
 // Each warp runs two independent MMA chains in the original K order.
 template<bool TWO>
 static __device__ __forceinline__ void project_tail(
@@ -458,37 +651,114 @@ static __device__ __forceinline__ void project_tail(
                    :: "r"(smem_u32(xs + r * pitch)), "l"((u64)(a.On + (u64)r * DD)), "r"((u32)(DD * 2)), "r"(ob) : "memory");
   }
 #endif
+#if GLM53_C1_TP == 16
+  float c0[4] = {}, c1[4] = {};
+#if defined(MCAST16)
+  // project_tail follows griddepcontrol.wait. The preceding boundary has
+  // incremented every active row, possibly across a 32-bit wrap.
+  u32 step;
+  const int rt = (tid >> 4) & 7;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+               : "=r"(step) : "l"(a.steps + (rt < TT ? rt : 0)) : "memory");
+#endif
+#if NH == 4
+  // W_o and On each have four complete 128-channel slices. The other
+  // four warps post zero partials and join the same CTA reduction.
+  if (warp < 4) {
+#endif
+#endif  // GLM53_C1_TP
   const u32 base = smem_u32(smem + (lane & 15) * ROWB + (warp * 128 + (lane >> 4) * 8) * 2);
   const u32 par = (u32)(ntl & 1);
+#if GLM53_C1_TP == 8
+#if defined(MCAST8)
+  // project_tail follows griddepcontrol.wait. The preceding boundary has
+  // incremented every active row, possibly across a 32-bit wrap.
+  u32 step;
+  const int rt = (tid >> 4) & 7;
+  asm volatile("ld.acquire.gpu.global.u32 %0, [%1];"
+               : "=r"(step) : "l"(a.steps + (rt < TT ? rt : 0)) : "memory");
+#endif
+#endif  // GLM53_C1_TP
 #ifdef DUAL_O_PRELOAD
   // Pull the first K chunk of each tile to registers during the On wait.
   uint4 w0[8], w1[8];
   wait_parity(smem_u32(full), par);
+#if GLM53_C1_TP >= 8
+  if (TWO) wait_parity(smem_u32(full + NKO), par);
+#else
   if (TWO) wait_parity(smem_u32(full + 2), par);
+#endif  // GLM53_C1_TP
 #pragma unroll
   for (int s = 0; s < 8; ++s) {
     LDM4(w0[s].x, w0[s].y, w0[s].z, w0[s].w, base + s * 32);
+#if GLM53_C1_TP >= 8
+    if (TWO) LDM4(w1[s].x, w1[s].y, w1[s].z, w1[s].w, base + NKO * STB + s * 32);
+  }
+#else
     if (TWO) LDM4(w1[s].x, w1[s].y, w1[s].z, w1[s].w, base + 2 * STB + s * 32);
   }
+#endif  // GLM53_C1_TP
 #endif
 #ifdef HEAD_OUT
+#if GLM53_C1_TP >= 8
+  read_out<4 * NKO>(a, gen, xs, warp, lane, padded);
+#else
   read_out<8>(a, gen, xs, warp, lane, padded);
+#endif  // GLM53_C1_TP
 #else
   wait_parity(smem_u32(obar), 0u);
 #endif
   u64* ts = a.ts;
   (void)ts;
   TS(5);
+#if GLM53_C1_TP == 8
+  float c0[4] = {}, c1[4] = {};
+#pragma unroll
+  for (int k = 0; k < NKO; ++k) {
+#elif GLM53_C1_TP == 16
+
+#pragma unroll
+  for (int k = 0; k < NKO; ++k) {
+#else
   float c0[4] = {}, c1[4] = {};
 #pragma unroll
   for (int k = 0; k < 2; ++k) {
+#endif  // GLM53_C1_TP
 #ifdef DUAL_O_PRELOAD
     if (k != 0)
 #endif
     {
       wait_parity(smem_u32(full + k), par);
+#if GLM53_C1_TP == 4
       if (TWO) wait_parity(smem_u32(full + k + 2), par);
     }
+#ifdef O_TRANSPOSE
+    // Read row-major [channel,token] records directly into the right
+    // operand of row.col m16n8k16. Lane 4*t+q receives two channels at
+    // 2*q and 2*q+1 for token t, then the corresponding pair at +8.
+    // Each warp owns two disjoint 128-channel blocks of xs.
+    const u32 head_base = smem_u32(xs + (k * 8 + warp) * 128 * 8);
+#ifdef O_TRANSPOSE_X4
+    u32 right[4];
+#endif
+#endif
+#elif GLM53_C1_TP == 0
+      if (TWO) wait_parity(smem_u32(full + k + 2), par);
+    }
+#else
+      if (TWO) wait_parity(smem_u32(full + k + NKO), par);
+    }
+#ifdef O_TRANSPOSE
+    // Read row-major [channel,token] records directly into the right
+    // operand of row.col m16n8k16. Lane 4*t+q receives two channels at
+    // 2*q and 2*q+1 for token t, then the corresponding pair at +8.
+    // Each warp owns NKO disjoint 128-channel blocks of xs.
+    const u32 head_base = smem_u32(xs + (k * 8 + warp) * 128 * 8);
+#ifdef O_TRANSPOSE_X4
+    u32 right[4];
+#endif
+#endif
+#endif  // GLM53_C1_TP
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
       uint4 u, v;
@@ -501,6 +771,29 @@ static __device__ __forceinline__ void project_tail(
       {
         const u32 addr = base + k * STB + s * 32;
         LDM4(u.x, u.y, u.z, u.w, addr);
+#if GLM53_C1_TP == 4
+        if (TWO) LDM4(v.x, v.y, v.z, v.w, addr + 2 * STB);
+      }
+#ifdef O_TRANSPOSE
+#ifdef O_TRANSPOSE_X4
+      if (!(s & 1))
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+          : "=r"(right[0]), "=r"(right[1]), "=r"(right[2]), "=r"(right[3])
+          : "r"(head_base + (s * 16 + lane) * 16) : "memory");
+      const u32 b0 = right[(s & 1) * 2], b1 = right[(s & 1) * 2 + 1];
+#else
+      u32 b0, b1;
+      asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+          : "=r"(b0), "=r"(b1) : "r"(head_base + (s * 16 + (lane & 15)) * 16) : "memory");
+#endif
+#else
+      u32 b0 = 0, b1 = 0;
+      if (g < TT) {
+        const u32* xr = (const u32*)(xs + g * pitch + (k * 8 + warp) * 128 + 16 * s);
+        b0 = xr[q]; b1 = xr[q + 4];
+      }
+#endif
+#elif GLM53_C1_TP == 0
         if (TWO) LDM4(v.x, v.y, v.z, v.w, addr + 2 * STB);
       }
       u32 b0 = 0, b1 = 0;
@@ -508,15 +801,72 @@ static __device__ __forceinline__ void project_tail(
         const u32* xr = (const u32*)(xs + g * pitch + (k * 8 + warp) * 128 + 16 * s);
         b0 = xr[q]; b1 = xr[q + 4];
       }
+#else
+        if (TWO) LDM4(v.x, v.y, v.z, v.w, addr + NKO * STB);
+      }
+#ifdef O_TRANSPOSE
+#ifdef O_TRANSPOSE_X4
+      if (!(s & 1))
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+          : "=r"(right[0]), "=r"(right[1]), "=r"(right[2]), "=r"(right[3])
+          : "r"(head_base + (s * 16 + lane) * 16) : "memory");
+      const u32 b0 = right[(s & 1) * 2], b1 = right[(s & 1) * 2 + 1];
+#else
+      u32 b0, b1;
+      asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];"
+          : "=r"(b0), "=r"(b1) : "r"(head_base + (s * 16 + (lane & 15)) * 16) : "memory");
+#endif
+#else
+      u32 b0 = 0, b1 = 0;
+      if (g < TT) {
+        const u32* xr = (const u32*)(xs + g * pitch + (k * 8 + warp) * 128 + 16 * s);
+        b0 = xr[q]; b1 = xr[q + 4];
+      }
+#endif
+#endif  // GLM53_C1_TP
       MMA(c0, u.x, u.y, u.z, u.w, b0, b1);
       if (TWO) MMA(c1, v.x, v.y, v.z, v.w, b0, b1);
     }
   }
+#if GLM53_C1_TP == 16
+#if NH == 4
+  }
+#endif
+#endif  // GLM53_C1_TP
   // The upper half of X is free after the QKV loop. Using it avoids
   // racing the QKV reduction on padded rows that publish On early.
   // XOR permutation keeps both the MMA scatter and the final row-major
   // gather conflict-free. A half warp stores 16 adjacent BF16 channels.
+#if GLM53_C1_TP == 4
+#ifdef O_TRANSPOSE
+  // No warp may overwrite a peer's late activation read. Reuse only
+  // bytes after the [2048,8] packed rows, still inside the X buffer.
+  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && NH == 16);
+  float* out = (float*)(xs + 8 * DD);
+#else
   float* out = (float*)(xs + TT * pitch);
+#endif
+#elif GLM53_C1_TP == 8
+#ifdef O_TRANSPOSE
+  // No warp may overwrite a peer's late activation read. Reuse only
+  // bytes after the [DD,8] packed rows, still inside the X buffer.
+  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && (NH == 8 || NH == 16));
+  float* out = (float*)(xs + 8 * DD);
+#else
+  float* out = (float*)(xs + TT * pitch);
+#endif
+#elif GLM53_C1_TP == 16
+#ifdef O_TRANSPOSE
+  // No warp may overwrite a peer's late activation read. Reuse only
+  // bytes after the [DD,8] packed rows, still inside the X buffer.
+  static_assert(8 * DD + 4096 <= TT * XRS && TT == 6 && (NH == 4 || NH == 8 || NH == 16));
+  float* out = (float*)(xs + 8 * DD);
+#else
+  float* out = (float*)(xs + TT * pitch);
+#endif
+#else
+  float* out = (float*)(xs + TT * pitch);
+#endif  // GLM53_C1_TP
   const int idx = warp * 128 + q * 32 + (q * 8 ^ g);
   out[idx] = c0[0]; out[idx ^ 16] = c0[1];
   out[idx ^ 8] = c0[2]; out[idx ^ 24] = c0[3];
@@ -531,8 +881,50 @@ static __device__ __forceinline__ void project_tail(
     const int src = tile * 1024 + ((tid & 127) ^ ((tk >> 1) * 8));
     float sum = 0.f;
 #pragma unroll
+#if GLM53_C1_TP == 8
+    for (int w = 0; w < 8; ++w) sum += out[src + w * 128];
+#if defined(MCAST8)
+    const u32 z = f2bf(sum);
+    const int ch = (bid + tile * a.NS) * 16 + row;
+    a.Y[tk * HID + ch] = (u16)z;
+    // One half warp owns each token. Both halves take the same branch.
+    // The ring uses negative zero as the not-yet-arrived sentinel.
+    const u32 remote = z == 0x8000u ? 0u : z;
+    const u32 word = remote | (__shfl_xor_sync(0xffffffffu, remote, 1) << 16);
+    const u64 off = (step & 3u) * a.slot_words + tk * (HID / 2) + (ch >> 1);
+    const u32 w1 = __shfl_xor_sync(0xffffffffu, word, 2);
+    const u32 w2 = __shfl_xor_sync(0xffffffffu, word, 4);
+    const u32 w3 = __shfl_xor_sync(0xffffffffu, word, 6);
+    if (!(row & 7))
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     :: "l"(a.dest + off), "r"(word), "r"(w1), "r"(w2), "r"(w3) : "memory");
+#else
+    a.Y[tk * HID + (bid + tile * a.NS) * 16 + row] = f2bf(sum);
+#endif
+#elif GLM53_C1_TP == 16
+    for (int w = 0; w < (NH == 4 ? 4 : 8); ++w) sum += out[src + w * 128];
+#if defined(MCAST16)
+    const u32 z = f2bf(sum);
+    const int ch = (bid + tile * a.NS) * 16 + row;
+    a.Y[tk * HID + ch] = (u16)z;
+    // One half warp owns each token. Both halves take the same branch.
+    // The ring uses negative zero as the not-yet-arrived sentinel.
+    const u32 remote = z == 0x8000u ? 0u : z;
+    const u32 word = remote | (__shfl_xor_sync(0xffffffffu, remote, 1) << 16);
+    const u64 off = (step & 3u) * a.slot_words + tk * (HID / 2) + (ch >> 1);
+    const u32 w1 = __shfl_xor_sync(0xffffffffu, word, 2);
+    const u32 w2 = __shfl_xor_sync(0xffffffffu, word, 4);
+    const u32 w3 = __shfl_xor_sync(0xffffffffu, word, 6);
+    if (!(row & 7))
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     :: "l"(a.dest + off), "r"(word), "r"(w1), "r"(w2), "r"(w3) : "memory");
+#else
+    a.Y[tk * HID + (bid + tile * a.NS) * 16 + row] = f2bf(sum);
+#endif
+#else
     for (int w = 0; w < 8; ++w) sum += out[src + w * 128];
     a.Y[tk * HID + (bid + tile * a.NS) * 16 + row] = f2bf(sum);
+#endif  // GLM53_C1_TP
   }
 }
 #endif
@@ -619,7 +1011,18 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
   __syncthreads();
   const int ncore_ctas = (int)gridDim.x - NS;
+#if GLM53_C1_TP >= 8
+#ifdef START
+  // Start the beta + F projections before assigning the recurrent CTAs.
+  static_assert(START == 9 && STAGES == 4 && TT == 6 && HPC == 1);
+  const int bid = s_ticket < START ? s_ticket :
+        (s_ticket < START + ncore_ctas ? NS + s_ticket - START : s_ticket - ncore_ctas);
+#else
   const int bid = s_ticket < ncore_ctas ? NS + s_ticket : s_ticket - ncore_ctas;
+#endif
+#else
+  const int bid = s_ticket < ncore_ctas ? NS + s_ticket : s_ticket - ncore_ctas;
+#endif  // GLM53_C1_TP
 #else
   const int bid = blockIdx.x;
 #endif
@@ -731,12 +1134,23 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         const u16* src;
         if (j < my) { const int t = tile_of(bid + (j / NKC) * NS); src = a.W + (u64)SRC_ROW(t * 16 + lane) * HID + (j % NKC) * KC; }
         else { const int jo = j - my, task = bid + (jo / NKO) * NS; src = a.Wo + (u64)(task * 16 + lane) * DD + (jo % NKO) * KC; }
+#if GLM53_C1_TP == 16
+        const int cols = NH == 4 && j >= my ? DD : KC;
+#endif  // GLM53_C1_TP
         const u32 fb = smem_u32(full + b);
+#if GLM53_C1_TP == 16
+        if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * cols * 2)) : "memory");
+#else
         if (lane == 0) asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(fb), "r"((u32)(16 * KC * 2)) : "memory");
+#endif  // GLM53_C1_TP
         __syncwarp();
         if (lane < 16)
           asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];"
+#if GLM53_C1_TP == 16
+                       :: "r"(smem_u32(smem + b * STB + lane * ROWB)), "l"((u64)src), "r"((u32)(cols * 2)), "r"(fb) : "memory");
+#else
                        :: "r"(smem_u32(smem + b * STB + lane * ROWB)), "l"((u64)src), "r"((u32)(KC * 2)), "r"(fb) : "memory");
+#endif  // GLM53_C1_TP
 #ifndef PARALLEL_X
         if (j == (STAGES < tot ? STAGES : tot) - 1) {
           asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -798,9 +1212,19 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       P_EXT_STORE \
     } while (0)
 #ifdef PARALLEL_EPI
+#if GLM53_C1_TP == 8
+#if (NH != 8 && NH != 16) || TT != 6 || defined(DYNT) || defined(ASYNCEPI)
+#error "PARALLEL_EPI requires static TP4/TP8 KDA with TT=6 and synchronous epilogue"
+#endif
+#elif GLM53_C1_TP == 16
+#if (NH != 4 && NH != 8 && NH != 16) || TT != 6 || defined(DYNT) || defined(ASYNCEPI)
+#error "PARALLEL_EPI requires static TP4/TP8 KDA with TT=6 and synchronous epilogue"
+#endif
+#else
 #if NH != 16 || TT != 6 || defined(DYNT) || defined(ASYNCEPI)
 #error "PARALLEL_EPI requires static TP4 KDA with TT=6 and synchronous epilogue"
 #endif
+#endif  // GLM53_C1_TP
 #define EPI_CHANNEL (tid >> 3)
 #define EPI_THREADS 128
 #else
@@ -1010,7 +1434,13 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             }
             const float next1 = __shfl_down_sync(0xffffffffu, out, 1, 8);
             const float next2 = __shfl_down_sync(0xffffffffu, out, 2, 8);
+#if GLM53_C1_TP >= 8
+            // H8 has 3336 rows. Threads for the last 8 clamped
+            // loads must still shuffle, but cannot publish tagged rows.
+            if (ROW_OK(row) && (tk == 0 || tk == 3)) {
+#else
             if (tk == 0 || tk == 3) {
+#endif  // GLM53_C1_TP
               float4* pr = (float4*)P + row * 2 + (tk == 3);
 #ifdef HEAD_OUT
               write128((float*)pr, __float_as_uint(out), __float_as_uint(next1), __float_as_uint(next2), PTAG);
@@ -1183,6 +1613,15 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #else
     u16* onb = a.On;
 #endif
+#if GLM53_C1_TP == 4
+    for (int i = tid; i < HPC * 128 * 16; i += 256) {
+      const int r = i >> 4, cc = i & 15;
+      *(uint4*)(s_wfb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wfb + ((u64)h0 * 128 + r) * 128) + cc);
+#ifndef GOFF
+      *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+#endif
+    }
+#elif GLM53_C1_TP == 0
 #ifdef ASYNC_F
     // One group per eight aligned 16-byte copies. Issue the gate
     // weights before waiting on state and tagged activation inputs.
@@ -1207,6 +1646,20 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
     }
 #endif
+#else
+#ifdef FB
+    const u32 fbar = gate_bar(smem, 0);
+    if (warp == 0) gate_issue<FB>(a.Wfb, s_wfb, h0, fbar, lane);
+#else
+    for (int i = tid; i < HPC * 128 * 16; i += 256) {
+      const int r = i >> 4, cc = i & 15;
+      *(uint4*)(s_wfb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wfb + ((u64)h0 * 128 + r) * 128) + cc);
+#ifndef GOFF
+      *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+#endif
+    }
+#endif
+#endif  // GLM53_C1_TP
     float dtr[HPC][2], Ah[HPC], nw[4];
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -1461,9 +1914,17 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     // ---------------- one CTA per HPC heads ----------------
     const int j = tid >> 1, half = tid & 1;
     if (padded) {
+#if GLM53_C1_TP != 4
+#if GLM53_C1_TP == 0
 #ifdef ASYNC_F
       asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
+#else
+#ifdef FB
+      wait_parity(fbar, 0u);
+#endif
+#endif  // GLM53_C1_TP
+#endif  // GLM53_C1_TP
       for (int i = tid; i < TT * HPC * 128; i += 256) {
         const int t = i / (HPC * 128), cc = i % (HPC * 128);
         onb[(u64)t * DD + h0 * 128 + cc] = 0;
@@ -1566,9 +2027,17 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int i = 0; i < 3; ++i) { const int idx = tid + 256 * i; if (idx < TT * 128) { s_fa[idx] = v[i]; s_ga[idx] = w[i]; } }
     }
 #endif
+#if GLM53_C1_TP != 4
+#if GLM53_C1_TP == 0
 #ifdef ASYNC_F
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
+#else
+#ifdef FB
+    wait_parity(fbar, 0u);
+#endif
+#endif  // GLM53_C1_TP
+#endif  // GLM53_C1_TP
     SYNC();
     TS(4);
     // forget gate on tensor cores: warp w -> channels 16w..16w+15 of each head, tokens as N
@@ -1683,7 +2152,13 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           }
         }
 #ifdef AB_FOLD4
+#if GLM53_C1_TP == 8
+        static_assert(TT == 6 && (NH == 8 || NH == 16) && NABH == 18);
+#elif GLM53_C1_TP == 16
+        static_assert(TT == 6 && (NH == 4 || NH == 8 || NH == 16) && NABH == 18);
+#else
         static_assert(TT == 6 && NH == 16 && NABH == 18);
+#endif  // GLM53_C1_TP
         constexpr int AB_FOLD = 4;
         _Pragma("unroll") for (int p = 0; p < 2; ++p) {
           if (p == part) {
@@ -1775,7 +2250,16 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
     TS(11);
 #if defined(PB) || defined(PACKED_AB)
+#if GLM53_C1_TP == 8
+#ifdef VBG
+    // Join the gate warps here. This covers S_AB and their V/beta writes.
+    asm volatile("bar.sync 7, 320;" ::: "memory");
+#else
     SYNC();   // H90: S_AB is written by warps 0-1 above and read by every warp below
+#endif
+#else
+    SYNC();   // H90: S_AB is written by warps 0-1 above and read by every warp below
+#endif  // GLM53_C1_TP
 #else
     __syncwarp();
 #endif
@@ -1784,6 +2268,34 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
       const int ch = 2 * DD + (h0 + hh) * 128 + j;
+#if GLM53_C1_TP == 8
+#ifdef VBG
+      float vv[6], bt[6];
+#pragma unroll
+      for (int t = 0; t < 6; ++t) {
+        vv[t] = S_KR(0)[128 * t + j];
+        bt[t] = S_BETA(0)[t];
+      }
+#elif defined(PB) && TT > 6
+      const float* pv = P + (u64)ch * PRW; const float* pb = P + (u64)(ROW_BETA + h0 + hh) * PRW;
+      const float* pp[6] = {pv, pv + 4, pv + 8, pb, pb + 4, pb + 8};
+      float4 r[6];
+      poll4<6>(r, pp, PTAG);
+      const float vv[TC] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z, r[2].x, 0.f};
+      const float bt[TC] = {r[3].x, r[3].y, r[3].z, r[4].x, r[4].y, r[4].z, r[5].x, 0.f};
+#elif defined(PB)
+      const float* pp[4] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4, P + (u64)(ROW_BETA + h0 + hh) * 8, P + (u64)(ROW_BETA + h0 + hh) * 8 + 4};
+      float4 r[4];
+      poll4<4>(r, pp, PTAG);
+      const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
+      const float bt[6] = {r[2].x, r[2].y, r[2].z, r[3].x, r[3].y, r[3].z};
+#else
+      float4 v0, v1; LDP2(v0, v1, P + (u64)ch * 8);
+      const float vv[6] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y};
+      float4 b0v, b1v; LDP2(b0v, b1v, P + (u64)(ROW_BETA + h0 + hh) * 8);
+      const float bt[6] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y};
+#endif
+#else
 #if defined(PB) && TT > 6
       const float* pv = P + (u64)ch * PRW; const float* pb = P + (u64)(ROW_BETA + h0 + hh) * PRW;
       const float* pp[6] = {pv, pv + 4, pv + 8, pb, pb + 4, pb + 8};
@@ -1803,6 +2315,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       float4 b0v, b1v; LDP2(b0v, b1v, P + (u64)(ROW_BETA + h0 + hh) * 8);
       const float bt[6] = {b0v.x, b0v.y, b0v.z, b0v.w, b1v.x, b1v.y};
 #endif
+#endif  // GLM53_C1_TP
       const float* ab = S_AB(hh);
 #pragma unroll
       for (int t = 0; t < TT; ++t) {
@@ -1816,11 +2329,20 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         if (half == 0) S_O(hh)[t * 128 + j] = ot;
       }
     }
+#if GLM53_C1_TP == 8
+#if defined(GOFF) && !defined(VBG)
+    asm volatile("bar.sync 7, 320;" ::: "memory");
+#else
+    // Retire all reads of S_KR before reusing it for the tagged projection.
+    SYNC();
+#endif
+#else
 #ifdef GOFF
     asm volatile("bar.sync 7, 320;" ::: "memory");
 #else
     SYNC();
 #endif
+#endif  // GLM53_C1_TP
     TS(9);
     // gated RMSNorm per (head, token); write On; release the head flags
     for (int task = warp; task < TT * HPC; task += 8) {
@@ -1866,6 +2388,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     float* s_ga = (float*)smem + TC * 128;
     float* hb = s_ga + TC * 128;
     u16* s_wgb = (u16*)(hb + HPC * HBLK) + HPC * 128 * WRS;
+#if GLM53_C1_TP == 4
+    for (int i = tl; i < HPC * 128 * 16; i += 64) {
+      const int r = i >> 4, cc = i & 15;
+      *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+    }
+#elif GLM53_C1_TP == 0
 #ifdef ASYNC_G
     // One group per eight aligned 16-byte copies. Issue the gate
     // weights before waiting on state and tagged activation inputs.
@@ -1887,12 +2415,31 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
     }
 #endif
+#else
+#ifdef GB
+    const u32 gbar = gate_bar(smem, 1);
+    if (warp == 8) gate_issue<GB>(a.Wgb, s_wgb, h0, gbar, lane);
+#else
+    for (int i = tl; i < HPC * 128 * 16; i += 64) {
+      const int r = i >> 4, cc = i & 15;
+      *(uint4*)(s_wgb + r * WRS + cc * 8) = __ldg((const uint4*)(a.Wgb + ((u64)h0 * 128 + r) * 128) + cc);
+    }
+#endif
+#endif  // GLM53_C1_TP
     asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     const int slot = __ldcg(a.slots), srow = __ldcg(a.srows), rrow = __ldcg(a.rrows);
+#if GLM53_C1_TP != 4
+#if GLM53_C1_TP == 0
 #ifdef ASYNC_G
     asm volatile("cp.async.wait_group 0;" ::: "memory");
 #endif
+#else
+#ifdef GB
+    if (slot < 0 || srow < 0 || rrow < 0) wait_parity(gbar, 0u);
+#endif
+#endif  // GLM53_C1_TP
+#endif  // GLM53_C1_TP
     if (!(slot < 0 || srow < 0 || rrow < 0)) {
 #ifdef COALESCED_GATE
       // Two output-gate warps collectively read all 128 channels. Each lane
@@ -1925,6 +2472,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         for (int i = 0; i < 6; ++i) { const int idx = tl + 64 * (6 * b2 + i); if (idx < TT * 128) s_ga[idx] = comp3(r[i], (idx >> 7) % 3); }
       }
 #endif
+#if GLM53_C1_TP >= 8
+#ifdef GB
+      wait_parity(gbar, 0u);
+#endif
+#endif  // GLM53_C1_TP
       asm volatile("bar.sync 8, 64;" ::: "memory");
 #pragma unroll
       for (int hh = 0; hh < HPC; ++hh)
@@ -1953,6 +2505,27 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             if (t < TT) S_OG(hh)[t * 128 + ch] = sigm(bfr(cg[r]));
           }
         }
+#if GLM53_C1_TP == 8
+#ifdef VBG
+    // Warps 8 and 9 service both halves of V once, in parallel with the
+    // state products. S_KR is dead until On publication and S_BETA is free.
+    static_assert(HPC == 1 && TT == 6 && WRS == 136 && PQ == 2 && NH == 8);
+    const float* vp = P + (u64)(2 * DD + h0 * 128 + tl) * PRW;
+    const float* bp = P + (u64)(ROW_BETA + h0) * PRW;
+    const float* vb[6] = {vp, vp + 4, vp + 64 * PRW, vp + 64 * PRW + 4, bp, bp + 4};
+    float4 vbr[6];
+    poll4<6>(vbr, vb, PTAG);
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+      for (int t = 0; t < 3; ++t)
+        S_KR(0)[((i & 1) * 3 + t) * 128 + (i >> 1) * 64 + tl] = comp3(vbr[i], t);
+    if (tl == 0) {
+#pragma unroll
+      for (int t = 0; t < 6; ++t) S_BETA(0)[t] = comp3(vbr[4 + t / 3], t % 3);
+    }
+#endif
+#endif  // GLM53_C1_TP
       asm volatile("bar.arrive 7, 320;" ::: "memory");
     }
   }
@@ -1978,7 +2551,10 @@ def ncore_of(defs, heads: int = 16) -> int:
         return 2 * heads
     if "C32" in defs:
         return 32
-    return 8 if heads == 8 else 16
+    if agentx.TP16_C1:
+        return heads if heads in (4, 8) else 16
+    else:
+        return 8 if heads == 8 else 16
 
 
 def core_smem(heads: int, ncore: int, tokens: int = 6) -> int:
@@ -1992,7 +2568,17 @@ def core_smem(heads: int, ncore: int, tokens: int = 6) -> int:
 def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
     """H101: the compile flags of a T-token build. T=7 always carries PB and GOFF; it refuses T7_REFUSED."""
     if int(tokens) != 6:
-        flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6)
+        if agentx.TP4_C1:
+            flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE)
+        elif agentx.TP8_C1:
+            flags = tuple(f for f in flags if not f.startswith("VBG="))
+            flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE
+                          and f not in _TMA_GATE and f not in _TMA_ROW)
+        elif agentx.TP16_C1:
+            flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE
+                          and f not in _TMA_GATE and f not in _TMA_ROW)
+        else:
+            flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6)
     if int(tokens) <= 6:
         return tuple(flags)
     bad = [f for f in flags if f in T7_REFUSED]
@@ -2014,7 +2600,18 @@ ENV_BUILD_OPTIONS = (
 _TP4_VERIFY6 = ('PACKED_AB', 'PARALLEL_X', 'COALESCED_GATE', 'PARALLEL_EPI', 'DUAL_O_PRELOAD', 'AB_FOLD4')
 
 
-_PACKET6 = ('ASYNC_F', 'ASYNC_G', 'F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
+if agentx.TP4_C1:
+    _PACKET6_SYNC = ('F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
+
+    _O_TRANSPOSE = ("O_TRANSPOSE", "O_TRANSPOSE_X4")
+elif not agentx.C1:
+    _PACKET6 = ('ASYNC_F', 'ASYNC_G', 'F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
+else:
+    _PACKET6_SYNC = ('F16_GATE', 'FAST_POLL', 'HEAD_OUT', 'BOTH_OUT', 'PAR_INIT', 'RELEASE_EARLY')
+
+    _O_TRANSPOSE = ("O_TRANSPOSE", "O_TRANSPOSE_X4")
+    _TMA_GATE = ("FB=16", "GB=16", "START=9")
+    _TMA_ROW = ("FB=128", "GB=128")
 
 
 def default_defs(heads: int) -> tuple:
@@ -2023,12 +2620,47 @@ def default_defs(heads: int) -> tuple:
     _GATE_OFF_CRITICAL_PATH=1 (GOFF), _ACQUIRE_EXIT_TICKET=1 (EXITF2)."""
     base = ("ASYNCEPI", "C32", "S5") if heads == 32 else ("S4",)
     defs = base + tuple(tok for env, tok in ENV_BUILD_OPTIONS if os.environ.get(env, "0").strip() not in ("", "0"))
+    if agentx.MULTI_NODE_C1:
+        if agentx.TP16_C1:
+            if (heads == 4 and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") == "1"
+                    and {"PB", "GOFF", "EXITF2"} <= set(defs)):
+                defs += _TP4_VERIFY6 + ("ONE_TICKET",) + _PACKET6_SYNC + _O_TRANSPOSE
+        # TP8 has one output chunk per tile and eight local head CTAs.
+        if (heads == 8 and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP8") == "1"
+                and {"PB", "GOFF", "EXITF2"} <= set(defs)):
+            defs += _TP4_VERIFY6 + ("ONE_TICKET",) + _PACKET6_SYNC
+            if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP8_LDM") == "4":
+                defs += _O_TRANSPOSE
     # Require all three explicit build options alongside the TP4 switch.
     if (heads == 16 and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP4") == "1"
             and {"PB", "GOFF", "EXITF2"} <= set(defs)):
         defs += _TP4_VERIFY6 + ("ONE_TICKET",)
-        if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_PACKET6") == "1":
-            defs += _PACKET6
+        if not agentx.C1:
+            if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_PACKET6") == "1":
+                defs += _PACKET6
+        else:
+            if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_PACKET6_SYNC") == "1":
+                defs += _PACKET6_SYNC
+                transpose = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_OUTPUT_LDM")
+                if transpose in ("2", "4"):
+                    defs += _O_TRANSPOSE[:1 if transpose == "2" else 2]
+    if agentx.MULTI_NODE_C1:
+        if agentx.TP8_C1:
+            if heads == 8 and "HEAD_OUT" in defs and "ONE_TICKET" in defs:
+                staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP8")
+                if staging == "1":
+                    defs += _TMA_GATE
+                elif staging == "2":
+                    defs += _TMA_ROW
+                if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP8_VB") == "1":
+                    defs += ("VBG=1",)
+        else:
+            if heads == 4 and "HEAD_OUT" in defs and "ONE_TICKET" in defs:
+                staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP16")
+                if staging == "1":
+                    defs += _TMA_GATE
+                elif staging == "2":
+                    defs += _TMA_ROW
     return defs
 
 
@@ -2055,8 +2687,21 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     if smem > 227 * 1024:
         raise ValueError(f"smem {smem}")
     major, minor = torch.cuda.get_device_capability(device_index)
-    tag = "".join("_" + d.lower() for d in flags)
-    opts = ("-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
+    if agentx.TP4_C1:
+        # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
+        aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4"}
+        tag = "".join("_" + aliases.get(d, d.lower()) for d in flags)
+    elif agentx.TP8_C1:
+        # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
+        aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST8": "mc8", "VBG=1": "vb1", "PARALLEL_X": "px"}
+        tag = "".join("_" + aliases.get(d, d.lower().replace("start=", "s").replace("=", "")) for d in flags)
+    elif agentx.TP16_C1:
+        # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
+        aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST16": "mc16"}
+        tag = "".join("_" + aliases.get(d, d.lower().replace("start=", "s").replace("=", "")) for d in flags)
+    else:
+        tag = "".join("_" + d.lower() for d in flags)
+    opts = (agentx.CUDA_FLAG, "-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
     if "ONE_TICKET" in flags:
         sms = torch.cuda.get_device_properties(device_index).multi_processor_count
         opts += (f"-DNCTA={sms}u",)
@@ -2064,7 +2709,10 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
     result = jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
     if "ONE_TICKET" in flags:
-        logger.info("NVIDIA megakernel: TP4 KDA compiled for %d heads, T=%d, %s", heads, tokens, tag)
+        if agentx.MULTI_NODE_C1:
+            logger.info("NVIDIA megakernel: persistent KDA compiled for %d heads, T=%d, %s", heads, tokens, tag)
+        else:
+            logger.info("NVIDIA megakernel: TP4 KDA compiled for %d heads, T=%d, %s", heads, tokens, tag)
     return result
 
 
@@ -2072,10 +2720,21 @@ def check_h90_flags(heads: int, flags) -> None:
     """H90 options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
     LON (Lamport On, per-warp o_proj start), PAIR (2-CTA cluster per head; needs PB and GOFF). All bit-exact."""
     f = set(flags)
-    if "ONE_TICKET" in f and (
-        "EXITF2" not in f or heads != 16 or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
-    ):
-        raise ValueError("ONE_TICKET requires EXITF2, 16 local heads and one completion counter")
+    if agentx.TP8_C1:
+        if "ONE_TICKET" in f and (
+            "EXITF2" not in f or heads not in (8, 16) or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
+        ):
+            raise ValueError("ONE_TICKET requires EXITF2, 8 or 16 local heads and one completion counter")
+    elif agentx.TP16_C1:
+        if "ONE_TICKET" in f and (
+            "EXITF2" not in f or heads not in (4, 8, 16) or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
+        ):
+            raise ValueError("ONE_TICKET requires EXITF2, 8 or 16 local heads and one completion counter")
+    else:
+        if "ONE_TICKET" in f and (
+            "EXITF2" not in f or heads != 16 or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
+        ):
+            raise ValueError("ONE_TICKET requires EXITF2, 16 local heads and one completion counter")
     if "PARALLEL_X" in f and f & {"DYNT", "ASYNCEPI"}:
         raise ValueError("PARALLEL_X requires the spare warp on the static stream path")
     if "COALESCED_GATE" in f and (not {"PB", "GOFF"} <= f or "PAIR" in f):
@@ -2134,6 +2793,11 @@ class _ArgStruct(ctypes.Structure):
     ]
 
 
+if agentx.MULTI_NODE_C1:
+    class _McastArg(_ArgStruct):
+        _fields_ = [("dest", ctypes.c_void_p), ("slot_words", ctypes.c_uint64), ("steps", ctypes.c_void_p)]
+
+
 def _ptr(t: torch.Tensor) -> int:
     return int(t.data_ptr())
 
@@ -2160,8 +2824,12 @@ class KdaPersistLayer:
     ):
         self.heads = H = int(a_log.numel())
         D = self.dim = H * 128
-        if H not in SUPPORTED_HEADS:
-            raise ValueError(f"persistent KDA supports local heads {SUPPORTED_HEADS}, got {H}")
+        if agentx.TP16_C1:
+            if H not in SUPPORTED_HEADS and H != 4:
+                raise ValueError(f"persistent KDA supports local heads {SUPPORTED_HEADS}, got {H}")
+        else:
+            if H not in SUPPORTED_HEADS:
+                raise ValueError(f"persistent KDA supports local heads {SUPPORTED_HEADS}, got {H}")
         dev = self.device = dt_bias.device
         self.W = qkvbfg_weight.detach()
         if self.W.shape != (3 * D + H + 256, HID) or self.W.dtype != torch.bfloat16 or not self.W.is_contiguous():
@@ -2192,11 +2860,43 @@ class KdaPersistLayer:
         if self.pair:
             self.grid = pair_grid(dev.index if dev.index is not None else torch.cuda.current_device(), H, 6, self.defs)
         self.ns = self.grid - ncore_of(flags, H)
-        if self.ns * 2 < HID // 16:
-            # A third output tile would overwrite a live ring slot.
-            self.defs = tuple(f for f in self.defs if f not in ("DUAL_O", "DUAL_O_PRELOAD"))
+        if agentx.TP16_C1:
+            if H == 4 and (not 128 <= self.ns <= 256 or
+                           not set(default_defs(4)) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
+                           or os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") != "1"):
+                raise ValueError("four-head KDA requires the opt-in fused M6 schedule and 128..256 stream CTAs")
+        if agentx.TP8_C1:
+            if self.ns * 2 < HID // 16:
+                # TP8 has no three-tile tail. Fall back to the original
+                # ticket and width handling before the layer is used.
+                if H == 8 and "ONE_TICKET" in self.defs:
+                    self.defs = tuple(f for f in self.defs if f not in
+                                      _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET","VBG=1"))
+                # A third output tile would overwrite a live ring slot.
+                self.defs = tuple(f for f in self.defs if f not in ("DUAL_O", "DUAL_O_PRELOAD"))
+        elif agentx.TP16_C1:
+            if self.ns * 2 < HID // 16:
+                # TP8 has no three-tile tail. Fall back to the original
+                # ticket and width handling before the layer is used.
+                if H == 8 and "ONE_TICKET" in self.defs:
+                    self.defs = tuple(f for f in self.defs if f not in
+                                      _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET",))
+                # A third output tile would overwrite a live ring slot.
+                self.defs = tuple(f for f in self.defs if f not in ("DUAL_O", "DUAL_O_PRELOAD"))
+        else:
+            if self.ns * 2 < HID // 16:
+                # A third output tile would overwrite a live ring slot.
+                self.defs = tuple(f for f in self.defs if f not in ("DUAL_O", "DUAL_O_PRELOAD"))
         if self.ns * 3 < HID // 16:
             raise ValueError("too few stream CTAs for the o_proj tiles")
+        if agentx.MULTI_NODE_C1:
+            # The real replay weights are row-major 128. The M6 bulk path
+            # packs once for a 136-wide shared pitch. Other widths keep 128.
+            self._wf6, self._wg6 = self.Wfb, self.Wgb
+            if "FB=16" in self.defs:
+                self._wf6 = torch.nn.functional.pad(self.Wfb, (0, 8))
+            if "GB=16" in self.defs:
+                self._wg6 = torch.nn.functional.pad(self.Wgb, (0, 8))
         nq = 3 * D + H + 256
         self.P = torch.zeros(nq, 12, device=dev, dtype=torch.float32)   # [o0 o1 o2 tag][o3 o4 o5 tag]([o6 . . tag] at T=7)
         self.ctl = torch.zeros(64, device=dev, dtype=torch.int32)
@@ -2208,6 +2908,11 @@ class KdaPersistLayer:
         self.Y = torch.zeros(8, HID, device=dev, dtype=torch.bfloat16)
         self.ts = torch.zeros(self.sms, 16, device=dev, dtype=torch.int64)
         self._built: set[int] = set()
+        if agentx.MULTI_NODE_C1:
+            if agentx.TP8_C1:
+                self.mcast8_ready = False
+            else:
+                self.mcast16_ready = False
 
     def clone_with_defs(self, defs: tuple) -> "KdaPersistLayer":
         """The same layer's weights in another build (own scratch): H90's in-server bitwise check reference."""
@@ -2223,6 +2928,9 @@ class KdaPersistLayer:
         return self.On3[(int(self.ctl[0]) - 1) % 3]
 
     def precompile(self, tokens: int) -> None:
+        if agentx.TP16_C1:
+            if self.heads == 4 and int(tokens) != 6:
+                return
         if int(tokens) > 6:
             try:
                 if self.pair:
@@ -2236,60 +2944,205 @@ class KdaPersistLayer:
         kernel(self.device.index, self.heads, int(tokens), self.defs)
         self._built.add(int(tokens))
 
+        if agentx.MULTI_NODE_C1:
+            if agentx.TP8_C1:
+                if (int(tokens) == 6 and self.heads == 8 and self.ns * 2 >= 256
+                        and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_MCAST8") == "1"
+                        and {"HEAD_OUT", "DUAL_O_PRELOAD", "ONE_TICKET", "PARALLEL_X"} <= set(self.defs)):
+                    kernel(self.device.index, self.heads, 6, self.defs + ("MCAST8",))
+                    self.mcast8_ready = True
+            else:
+                if (int(tokens) == 6 and self.heads == 4 and 128 <= self.ns <= 256
+                        and os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_MCAST16") == "1"
+                        and {"HEAD_OUT", "DUAL_O_PRELOAD", "ONE_TICKET", "PARALLEL_X", "O_TRANSPOSE_X4"} <= set(self.defs)):
+                    kernel(self.device.index, self.heads, 6, self.defs + ("MCAST16",))
+                    self.mcast16_ready = True
+
     def ready(self, tokens: int) -> bool:
         return int(tokens) in self._built
 
-    def run(
-        self,
-        x: torch.Tensor,
-        *,
-        conv_state: torch.Tensor,     # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
-        ssm_state: torch.Tensor,      # [S, H, 128, 128] fp32
-        state_slots: torch.Tensor,    # [>=1] int32
-        scratch_rows: torch.Tensor,   # [>=1] int32
-        ring_rows: torch.Tensor,      # [>=1] int32
-        conv_window: torch.Tensor,    # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
-        rings: tuple,                 # (rawv, rawk, g, beta)
-        stream: Optional[int] = None,
-    ) -> torch.Tensor:
-        from sgl_nvidia_mega.common import jit
+    if agentx.TP8_C1:
+        def run(
+            self,
+            x: torch.Tensor,
+            *,
+            conv_state: torch.Tensor,     # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
+            ssm_state: torch.Tensor,      # [S, H, 128, 128] fp32
+            state_slots: torch.Tensor,    # [>=1] int32
+            scratch_rows: torch.Tensor,   # [>=1] int32
+            ring_rows: torch.Tensor,      # [>=1] int32
+            conv_window: torch.Tensor,    # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
+            rings: tuple,                 # (rawv, rawk, g, beta)
+            stream: Optional[int] = None,
+            mcast8=None,
+        ) -> torch.Tensor:
+            from sgl_nvidia_mega.common import jit
 
-        T = int(x.shape[0])
-        if T not in SUPPORTED_TOKENS or x.shape[1] != HID or x.dtype != torch.bfloat16:
-            raise ValueError(f"x {x.dtype}{tuple(x.shape)}")
-        if not x.is_contiguous():
-            x = x.contiguous()
-        k = kernel(self.device.index, self.heads, T, self.defs)
-        self._built.add(T)
-        cs = conv_state.transpose(-1, -2)
-        cwv = conv_window.transpose(-1, -2)
-        rawv, rawk, rg, rb = rings
-        st = ssm_state
-        if st.stride(-1) != 1 or st.stride(-2) != DK or st.stride(-3) != DV * DK:
-            raise ValueError(f"ssm state strides {st.stride()}")
-        for r in (rawv, rawk, rg):
-            if r.stride(-1) != 1:
-                raise ValueError("ring inner stride")
-        s = _ArgStruct()
-        s.W, s.X, s.Wfb, s.Wgb = _ptr(self.W), _ptr(x), _ptr(self.Wfb), _ptr(self.Wgb)
-        s.convw, s.cst = _ptr(self.convw), _ptr(cs)
-        s.cs_slot, s.cs_ch, s.cs_t = cs.stride(0), cs.stride(1), cs.stride(2)
-        s.alog, s.dtb, s.normw = _ptr(self.alog), _ptr(self.dtb), _ptr(self.normw)
-        s.state, s.st_slot, s.Wo = _ptr(st), st.stride(0), _ptr(self.Wo)
-        s.slots, s.srows, s.rrows = _ptr(state_slots), _ptr(scratch_rows), _ptr(ring_rows)
-        s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = _ptr(cwv), cwv.stride(0), cwv.stride(1), cwv.stride(2), cwv.stride(3)
-        s.rawv, s.rv_row, s.rv_h, s.rv_t = _ptr(rawv), rawv.stride(0), rawv.stride(1), rawv.stride(2)
-        s.rawk, s.rk_row, s.rk_h, s.rk_t = _ptr(rawk), rawk.stride(0), rawk.stride(1), rawk.stride(2)
-        s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
-        s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
-        s.lower_bound, s.eps = self.lower_bound, self.eps
-        s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
-        s.NS, s.ts = self.ns, _ptr(self.ts)
-        if stream is None:
-            stream = torch.cuda.current_stream().cuda_stream
-        # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
-        jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
-        return self.Y[:T]
+            T = int(x.shape[0])
+            if T not in SUPPORTED_TOKENS or x.shape[1] != HID or x.dtype != torch.bfloat16:
+                raise ValueError(f"x {x.dtype}{tuple(x.shape)}")
+            if not x.is_contiguous():
+                x = x.contiguous()
+            defs = self.defs
+            if mcast8 is not None:
+                if T != 6 or not self.mcast8_ready or stream is not None:
+                    raise ValueError("MCAST8 requires precompiled TP8 verify and the current stream")
+                defs = defs + ("MCAST8",)
+            k = kernel(self.device.index, self.heads, T, defs)
+            self._built.add(T)
+            cs = conv_state.transpose(-1, -2)
+            cwv = conv_window.transpose(-1, -2)
+            rawv, rawk, rg, rb = rings
+            st = ssm_state
+            if st.stride(-1) != 1 or st.stride(-2) != DK or st.stride(-3) != DV * DK:
+                raise ValueError(f"ssm state strides {st.stride()}")
+            for r in (rawv, rawk, rg):
+                if r.stride(-1) != 1:
+                    raise ValueError("ring inner stride")
+            if mcast8 is None:
+                s = _ArgStruct()
+            else:
+                ext, ring_id, steps = mcast8
+                s = _McastArg()
+                layout = ext.arm_kda_mcast8(ring_id, self.Y, steps)
+                s.dest, s.slot_words, s.steps = layout[0], layout[1], _ptr(steps)
+            s.W, s.X, s.Wfb, s.Wgb = _ptr(self.W), _ptr(x), _ptr(self._wf6 if T == 6 else self.Wfb), _ptr(self._wg6 if T == 6 else self.Wgb)
+            s.convw, s.cst = _ptr(self.convw), _ptr(cs)
+            s.cs_slot, s.cs_ch, s.cs_t = cs.stride(0), cs.stride(1), cs.stride(2)
+            s.alog, s.dtb, s.normw = _ptr(self.alog), _ptr(self.dtb), _ptr(self.normw)
+            s.state, s.st_slot, s.Wo = _ptr(st), st.stride(0), _ptr(self.Wo)
+            s.slots, s.srows, s.rrows = _ptr(state_slots), _ptr(scratch_rows), _ptr(ring_rows)
+            s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = _ptr(cwv), cwv.stride(0), cwv.stride(1), cwv.stride(2), cwv.stride(3)
+            s.rawv, s.rv_row, s.rv_h, s.rv_t = _ptr(rawv), rawv.stride(0), rawv.stride(1), rawv.stride(2)
+            s.rawk, s.rk_row, s.rk_h, s.rk_t = _ptr(rawk), rawk.stride(0), rawk.stride(1), rawk.stride(2)
+            s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
+            s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
+            s.lower_bound, s.eps = self.lower_bound, self.eps
+            s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
+            s.NS, s.ts = self.ns, _ptr(self.ts)
+            if stream is None:
+                stream = torch.cuda.current_stream().cuda_stream
+            # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
+            jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
+            return self.Y[:T]
+    elif agentx.TP16_C1:
+        def run(
+            self,
+            x: torch.Tensor,
+            *,
+            conv_state: torch.Tensor,     # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
+            ssm_state: torch.Tensor,      # [S, H, 128, 128] fp32
+            state_slots: torch.Tensor,    # [>=1] int32
+            scratch_rows: torch.Tensor,   # [>=1] int32
+            ring_rows: torch.Tensor,      # [>=1] int32
+            conv_window: torch.Tensor,    # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
+            rings: tuple,                 # (rawv, rawk, g, beta)
+            stream: Optional[int] = None,
+            mcast16=None,
+        ) -> torch.Tensor:
+            from sgl_nvidia_mega.common import jit
+
+            T = int(x.shape[0])
+            if self.heads == 4 and T != 6:
+                raise ValueError("four-head persistent KDA requires exactly six verify rows")
+            if T not in SUPPORTED_TOKENS or x.shape[1] != HID or x.dtype != torch.bfloat16:
+                raise ValueError(f"x {x.dtype}{tuple(x.shape)}")
+            if not x.is_contiguous():
+                x = x.contiguous()
+            defs = self.defs
+            if mcast16 is not None:
+                if T != 6 or not self.mcast16_ready or stream is not None:
+                    raise ValueError("MCAST16 requires precompiled TP16 verify and the current stream")
+                defs = defs + ("MCAST16",)
+            k = kernel(self.device.index, self.heads, T, defs)
+            self._built.add(T)
+            cs = conv_state.transpose(-1, -2)
+            cwv = conv_window.transpose(-1, -2)
+            rawv, rawk, rg, rb = rings
+            st = ssm_state
+            if st.stride(-1) != 1 or st.stride(-2) != DK or st.stride(-3) != DV * DK:
+                raise ValueError(f"ssm state strides {st.stride()}")
+            for r in (rawv, rawk, rg):
+                if r.stride(-1) != 1:
+                    raise ValueError("ring inner stride")
+            if mcast16 is None:
+                s = _ArgStruct()
+            else:
+                ext, ring_id, steps = mcast16
+                s = _McastArg()
+                layout = ext.arm_kda_mcast16(ring_id, self.Y, steps)
+                s.dest, s.slot_words, s.steps = layout[0], layout[1], _ptr(steps)
+            s.W, s.X, s.Wfb, s.Wgb = _ptr(self.W), _ptr(x), _ptr(self._wf6 if T == 6 else self.Wfb), _ptr(self._wg6 if T == 6 else self.Wgb)
+            s.convw, s.cst = _ptr(self.convw), _ptr(cs)
+            s.cs_slot, s.cs_ch, s.cs_t = cs.stride(0), cs.stride(1), cs.stride(2)
+            s.alog, s.dtb, s.normw = _ptr(self.alog), _ptr(self.dtb), _ptr(self.normw)
+            s.state, s.st_slot, s.Wo = _ptr(st), st.stride(0), _ptr(self.Wo)
+            s.slots, s.srows, s.rrows = _ptr(state_slots), _ptr(scratch_rows), _ptr(ring_rows)
+            s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = _ptr(cwv), cwv.stride(0), cwv.stride(1), cwv.stride(2), cwv.stride(3)
+            s.rawv, s.rv_row, s.rv_h, s.rv_t = _ptr(rawv), rawv.stride(0), rawv.stride(1), rawv.stride(2)
+            s.rawk, s.rk_row, s.rk_h, s.rk_t = _ptr(rawk), rawk.stride(0), rawk.stride(1), rawk.stride(2)
+            s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
+            s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
+            s.lower_bound, s.eps = self.lower_bound, self.eps
+            s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
+            s.NS, s.ts = self.ns, _ptr(self.ts)
+            if stream is None:
+                stream = torch.cuda.current_stream().cuda_stream
+            # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
+            jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
+            return self.Y[:T]
+    else:
+        def run(
+            self,
+            x: torch.Tensor,
+            *,
+            conv_state: torch.Tensor,     # conv[0] of the layer cache (the served kernel's transpose(-1,-2) view is taken here)
+            ssm_state: torch.Tensor,      # [S, H, 128, 128] fp32
+            state_slots: torch.Tensor,    # [>=1] int32
+            scratch_rows: torch.Tensor,   # [>=1] int32
+            ring_rows: torch.Tensor,      # [>=1] int32
+            conv_window: torch.Tensor,    # intermediate_conv_window[0] (transpose(-1,-2) view taken here)
+            rings: tuple,                 # (rawv, rawk, g, beta)
+            stream: Optional[int] = None,
+        ) -> torch.Tensor:
+            from sgl_nvidia_mega.common import jit
+
+            T = int(x.shape[0])
+            if T not in SUPPORTED_TOKENS or x.shape[1] != HID or x.dtype != torch.bfloat16:
+                raise ValueError(f"x {x.dtype}{tuple(x.shape)}")
+            if not x.is_contiguous():
+                x = x.contiguous()
+            k = kernel(self.device.index, self.heads, T, self.defs)
+            self._built.add(T)
+            cs = conv_state.transpose(-1, -2)
+            cwv = conv_window.transpose(-1, -2)
+            rawv, rawk, rg, rb = rings
+            st = ssm_state
+            if st.stride(-1) != 1 or st.stride(-2) != DK or st.stride(-3) != DV * DK:
+                raise ValueError(f"ssm state strides {st.stride()}")
+            for r in (rawv, rawk, rg):
+                if r.stride(-1) != 1:
+                    raise ValueError("ring inner stride")
+            s = _ArgStruct()
+            s.W, s.X, s.Wfb, s.Wgb = _ptr(self.W), _ptr(x), _ptr(self.Wfb), _ptr(self.Wgb)
+            s.convw, s.cst = _ptr(self.convw), _ptr(cs)
+            s.cs_slot, s.cs_ch, s.cs_t = cs.stride(0), cs.stride(1), cs.stride(2)
+            s.alog, s.dtb, s.normw = _ptr(self.alog), _ptr(self.dtb), _ptr(self.normw)
+            s.state, s.st_slot, s.Wo = _ptr(st), st.stride(0), _ptr(self.Wo)
+            s.slots, s.srows, s.rrows = _ptr(state_slots), _ptr(scratch_rows), _ptr(ring_rows)
+            s.cwin, s.cw_row, s.cw_t, s.cw_ch, s.cw_i = _ptr(cwv), cwv.stride(0), cwv.stride(1), cwv.stride(2), cwv.stride(3)
+            s.rawv, s.rv_row, s.rv_h, s.rv_t = _ptr(rawv), rawv.stride(0), rawv.stride(1), rawv.stride(2)
+            s.rawk, s.rk_row, s.rk_h, s.rk_t = _ptr(rawk), rawk.stride(0), rawk.stride(1), rawk.stride(2)
+            s.ringg, s.rg_row, s.rg_h, s.rg_t = _ptr(rg), rg.stride(0), rg.stride(1), rg.stride(2)
+            s.ringb, s.rb_row, s.rb_h, s.rb_t = _ptr(rb), rb.stride(0), rb.stride(1), rb.stride(2)
+            s.lower_bound, s.eps = self.lower_bound, self.eps
+            s.P, s.On, s.Y, s.ctl = _ptr(self.P), _ptr(self.On3 if self.lon else self._on), _ptr(self.Y), _ptr(self.ctl)
+            s.NS, s.ts = self.ns, _ptr(self.ts)
+            if stream is None:
+                stream = torch.cuda.current_stream().cuda_stream
+            # PAIR: the grid is sized on the T=6 build; T=5 needs less shared memory, so at least as many clusters fit
+            jit.launch(k, (self.grid, 1, 1), [s], stream, cluster=(2, 1, 1) if self.pair else None)
+            return self.Y[:T]
 
 
 def persist_level() -> int:
