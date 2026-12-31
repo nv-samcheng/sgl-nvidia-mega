@@ -1954,6 +1954,14 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       if (tid == 0) red_release_add(ctl + 32, HPC);
 #endif
     } else {
+#ifdef EARLY_QK
+    // The stream CTA publishes two tagged packets per Q or K channel.
+    // The early read is usable only after checking both generation tags.
+    static_assert(TT == 6 && HPC == 1 && NH == 4 && GLM53_C1_TP == 16);
+    const int qk_row = ((tid & 128) ? DD : 0) + h0 * 128 + (tid & 127);
+    const float* qk_src = P + (u64)qk_row * 8;
+    float4 early0, early1;
+#endif
     // committed state rows (V row j, K interleave half) in registers, read after the dependency wait
     float S[HPC][64];
 #pragma unroll
@@ -2057,6 +2065,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif  // GLM53_C1_TP
     SYNC();
     TS(4);
+#ifdef EARLY_QK
+    // Issue these loads with no spin before the independent forget gate MMA.
+    early0 = ldr4(qk_src);
+    early1 = ldr4(qk_src + 4);
+#endif
     // forget gate on tensor cores: warp w -> channels 16w..16w+15 of each head, tokens as N
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -2120,7 +2133,17 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       const float vv[TC] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z, r[2].x, 0.f};
 #elif defined(PB)
       const float* pp[2] = {P + (u64)ch * 8, P + (u64)ch * 8 + 4}; float4 r[2];
+#ifdef EARLY_QK
+      const u32 z = rt_zero();
+      if (((tagw(early0, z) ^ PTAG) | (tagw(early1, z) ^ PTAG)) == 0) {
+        r[0] = early0;
+        r[1] = early1;
+      } else {
+        poll4<2>(r, pp, PTAG);
+      }
+#else
       poll4<2>(r, pp, PTAG);
+#endif
       const float vv[6] = {r[0].x, r[0].y, r[0].z, r[1].x, r[1].y, r[1].z};
 #else
       float4 v0, v1; LDP2(v0, v1, P + (u64)ch * 8);
@@ -2131,6 +2154,34 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
       for (int t = 0; t < TT; ++t) dst[t * 128 + cc] = vv[t];
     }
     SYNC();
+#ifdef EARLY_QK
+    // A warp handles the two independent reductions of one token.
+    // Keep the channel order and XOR tree of each original norm.
+    if (warp < TT) {
+      float* qrow = S_Q(0) + warp * 128;
+      float* krow = S_K(0) + warp * 128;
+      float qs = 0.f, ks = 0.f, qv[4], kv[4];
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        qv[e] = qrow[lane + 32 * e];
+        kv[e] = krow[lane + 32 * e];
+        qs += qv[e] * qv[e];
+        ks += kv[e] * kv[e];
+      }
+#pragma unroll
+      for (int off = 16; off; off >>= 1) {
+        qs += __shfl_xor_sync(0xffffffffu, qs, off);
+        ks += __shfl_xor_sync(0xffffffffu, ks, off);
+      }
+      const float qi = rsqrt_fast(qs + 1e-6f) * 0.08838834764831845f;
+      const float ki = rsqrt_fast(ks + 1e-6f);
+#pragma unroll
+      for (int e = 0; e < 4; ++e) {
+        qrow[lane + 32 * e] = qv[e] * qi;
+        krow[lane + 32 * e] = kv[e] * ki;
+      }
+    }
+#else
     for (int task = warp; task < 2 * TT * HPC; task += 8) {
       const int hh = task / (2 * TT), tk = task % (2 * TT);
       float* v = (tk < TT ? S_Q(hh) : S_K(hh)) + (tk % TT) * 128;
@@ -2143,6 +2194,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int e = 0; e < 4; ++e) v[lane + 32 * e] *= inv;
     }
+#endif
     SYNC();
     TS(7);
     // chunked form, before v: per channel Dc_t k_t, Dc_t q_t, k_s R_s(T-1), Dc_(T-1) and the A/B partials
@@ -2585,6 +2637,7 @@ def core_smem(heads: int, ncore: int, tokens: int = 6) -> int:
 def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
     """H101: the compile flags of a T-token build. T=7 always carries PB and GOFF; it refuses T7_REFUSED."""
     if int(tokens) != 6:
+        flags = tuple(f for f in flags if f != "EARLY_QK")
         if agentx.TP4_C1:
             flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE)
         elif agentx.TP8_C1:
@@ -2693,6 +2746,8 @@ def default_defs(heads: int) -> tuple:
                     defs += _TMA_GATE
                     if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP16_COMPACT") == "1":
                         defs += _TP16_COMPACT
+                        if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_EARLY_QK") == "1":
+                            defs += ("EARLY_QK",)
                 elif staging == "2":
                     defs += _TMA_ROW
     return defs
@@ -2742,7 +2797,8 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
         opts += (f"-DNCTA={grid}u",)
         if "SMALL_GRID" in flags:
             # The full flag list is hashed by jit.compile_source.
-            tag = "_compact_vbg_skip4" + ("_mc16" if "MCAST16" in flags else "")
+            tag = "_compact_vbg_skip4" + ("_eqk" if "EARLY_QK" in flags else "")
+            tag += "_mc16" if "MCAST16" in flags else ""
         tag += f"_cta{grid}"
     cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
     result = jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
@@ -2901,7 +2957,7 @@ class KdaPersistLayer:
         if agentx.TP16_C1:
             if H == 4 and (not 128 <= self.ns <= 256 or
                            # Allow the bitwise reference to retain its original full grid.
-                           not (set(default_defs(4)) - set(_TP16_COMPACT)) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
+                           not (set(default_defs(4)) - set(_TP16_COMPACT) - {"EARLY_QK"}) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
                            or os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") != "1"):
                 raise ValueError("four-head KDA requires the opt-in fused M6 schedule and 128..256 stream CTAs")
         if agentx.TP8_C1:
