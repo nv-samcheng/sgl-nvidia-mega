@@ -191,6 +191,8 @@ class Nvfp4MoeSmallM_Flash:
     """
 
     early_fc1 = False
+    tp16_pipeline = False
+    fc1_wait = BIG
 
     if not agentx.C1:
         def __init__(
@@ -1146,6 +1148,15 @@ class Nvfp4MoeSmallM_Flash:
     @cute.jit
     def fc1_chunk(self, tmap_ptr, sf13, dst, expert, quarter, crank, c, bar, policy):
         """Load 1 of 2 FC1 chunks (32 KiB weights + 4 KiB scales) for H=4096."""
+        if cutlass.const_expr(self.tp16_pipeline):
+            src = (
+                sf13
+                + Int64(expert) * self.sf13_per_expert
+                + Int64(64 * quarter + 16 * crank + 8 * c) * 512
+            )
+            sf_bar = bar + B_XREADY - B_FULL
+            P.mbarrier_arrive_expect_tx(sf_bar, 4096)
+            P.bulk_copy_g2s(dst + 32768, src, 4096, sf_bar, policy)
         P.tma_load_3d(
             dst,
             tmap_ptr,
@@ -1155,12 +1166,13 @@ class Nvfp4MoeSmallM_Flash:
             bar,
             policy,
         )
-        src = (
-            sf13
-            + Int64(expert) * self.sf13_per_expert
-            + Int64(64 * quarter + 16 * crank + 8 * c) * 512
-        )
-        P.bulk_copy_g2s(dst + 32768, src, 4096, bar, policy)
+        if cutlass.const_expr(not self.tp16_pipeline):
+            src = (
+                sf13
+                + Int64(expert) * self.sf13_per_expert
+                + Int64(64 * quarter + 16 * crank + 8 * c) * 512
+            )
+            P.bulk_copy_g2s(dst + 32768, src, 4096, bar, policy)
 
     @cute.jit
     def ring_tail(self, misc, it):
@@ -1570,6 +1582,12 @@ class Nvfp4MoeSmallM_Flash:
         ):
             policy = P.l2_policy("evict_first")
             depth = Int32(self.depth)
+            if cutlass.const_expr(self.tp16_pipeline):
+                # Keep depth three on complete waves. Let only the long
+                # clusters issue all four slots of an uneven third wave.
+                total = Int32(P.ld_shared_u32(misc + M_NTILES)) * self.q_groups
+                if (nunits >= 3) & (nunits * nclusters > total) & ((nunits - 1) * nclusters < total):
+                    depth = Int32(0)
             if cutlass.const_expr(self.bal != 0):
                 total_b = Int32(P.ld_shared_u32(misc + M_NTILES)) * self.q_groups
                 maxb = (total_b + nclusters - 1) // nclusters
@@ -1590,7 +1608,7 @@ class Nvfp4MoeSmallM_Flash:
                 npre = 2 if cutlass.const_expr(self.pre == 2) else 1
                 for c in cutlass.range_constexpr(npre):
                     if cutlass.const_expr(not self.early_fc1):
-                        P.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * c, BIG)
+                        P.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * c, self.fc1_wait)
                         self.fc1_chunk(
                             tmap_ptr,
                             sf13,
@@ -1642,7 +1660,7 @@ class Nvfp4MoeSmallM_Flash:
                                         P.mbarrier_wait_parity(
                                             misc + B_EMPTY + 8 * s, ((it // RING) - 1) & 1
                                         )
-                                    P.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * s, BIG)
+                                    P.mbarrier_arrive_expect_tx(misc + B_FULL + 8 * s, self.fc1_wait)
                                     self.fc1_chunk(
                                         tmap_ptr,
                                         sf13,
@@ -1679,6 +1697,10 @@ class Nvfp4MoeSmallM_Flash:
                                     misc + B_FULL + 8 * s,
                                     policy,
                                 )
+                                # Keep the scale phase in step on FC2 slots
+                                # even though FC2 transfers scales and data together.
+                                if cutlass.const_expr(self.tp16_pipeline):
+                                    P.mbarrier_arrive(misc + B_XREADY + 8 * s)
                                 it = it + 1
                 if cutlass.const_expr(self.trace_addr != 0):
                     self.tr(16)
@@ -2121,12 +2143,13 @@ class Nvfp4MoeSmallM_Flash:
             lead = P.elect_leader()
             s_ring = base + OFF_RING
             it = Int32(0)
+            first_bar = B_XREADY if cutlass.const_expr(self.tp16_pipeline) else B_FULL
 
             for k in cutlass.range(nunits + LOOKAHEAD, unroll=1):
                 if k < nunits:
                     for c in cutlass.range_constexpr(FC1_CHUNKS):
                         s = it % RING
-                        P.mbarrier_wait_parity(misc + B_FULL + 8 * s, (it // RING) & 1)
+                        P.mbarrier_wait_parity(misc + first_bar + 8 * s, (it // RING) & 1)
                         P.tc_fence_after()
                         sd = P.smem_desc(s_ring + s * BIG + 32768, 0, 128, 0)
                         P.tc_burst(
@@ -2150,6 +2173,8 @@ class Nvfp4MoeSmallM_Flash:
                 if (k >= LOOKAHEAD) & (k - LOOKAHEAD < nunits):
                     i = k - LOOKAHEAD
                     s = it % RING
+                    if cutlass.const_expr(self.tp16_pipeline):
+                        P.mbarrier_wait_parity(misc + B_XREADY + 8 * s, (it // RING) & 1)
                     P.mbarrier_wait_parity(misc + B_FULL + 8 * s, (it // RING) & 1)
                     P.tc_fence_after()
                     sd = P.smem_desc(s_ring + s * BIG + 16384, 0, 128, 0)
@@ -4701,6 +4726,20 @@ class Nvfp4MoeSmallM_Flash:
                                 # This warp can populate up to four FC1 ring slots
                                 # while warp 0 packs routes for all six input rows.
                                 pick = P.ld_cg_s32(ids + Int64(lane) * 4)
+                                # The first eight expert slots are exactly row zero
+                                # because its top eight IDs are distinct. Their issuing
+                                # lanes can start before warp-wide deduplication.
+                                if cutlass.const_expr(self.tp16_pipeline):
+                                    if cl < TOP_K * self.q_groups:
+                                        if lane == cl // self.q_groups:
+                                            policy = P.l2_policy("evict_first")
+                                            for c in cutlass.range_constexpr(FC1_CHUNKS):
+                                                bar = misc + B_FULL + 8 * c
+                                                P.mbarrier_arrive_expect_tx(bar, self.fc1_wait)
+                                                self.fc1_chunk(
+                                                    tmap.get_ptr().toint(), sf13, base + OFF_RING + c * BIG,
+                                                    pick, cl % self.q_groups, crank, c, bar, policy,
+                                                )
                                 peers = P.match_any_sync(pick)
                                 below = (Uint32(1) << Uint32(lane)) - Uint32(1)
                                 leader = (peers & below) == 0
@@ -4711,14 +4750,23 @@ class Nvfp4MoeSmallM_Flash:
                                     block_j = cl + j * nclusters
                                     tile = block_j // self.q_groups
                                     quarter = block_j % self.q_groups
-                                    hit = Uint32(cute.arch.vote_ballot_sync(leader & (ordinal == tile)))
-                                    idx = P.popc((hit & (Uint32(0) - hit)) - Uint32(1))
-                                    expert = cute.arch.shuffle_sync(pick, idx & 31)
-                                    if (lane == 0) & (hit != 0):
+                                    if cutlass.const_expr(self.tp16_pipeline):
+                                        # One issuing lane per unique expert. Warp 0
+                                        # still skips the same prefix of ring slots.
+                                        take = leader & (ordinal == tile)
+                                        if cutlass.const_expr(j == 0):
+                                            take = take & (cl >= TOP_K * self.q_groups)
+                                        expert = pick
+                                    else:
+                                        hit = Uint32(cute.arch.vote_ballot_sync(leader & (ordinal == tile)))
+                                        idx = P.popc((hit & (Uint32(0) - hit)) - Uint32(1))
+                                        expert = cute.arch.shuffle_sync(pick, idx & 31)
+                                        take = (lane == 0) & (hit != 0)
+                                    if take:
                                         for c in cutlass.range_constexpr(FC1_CHUNKS):
                                             slot = j * FC1_CHUNKS + c
                                             bar = misc + B_FULL + 8 * slot
-                                            P.mbarrier_arrive_expect_tx(bar, BIG)
+                                            P.mbarrier_arrive_expect_tx(bar, self.fc1_wait)
                                             self.fc1_chunk(
                                                 tmap.get_ptr().toint(), sf13, base + OFF_RING + slot * BIG,
                                                 expert, quarter, crank, c, bar, policy,
@@ -4737,7 +4785,7 @@ class Nvfp4MoeSmallM_Flash:
                                 policy = P.l2_policy("evict_first")
                                 for c in cutlass.range_constexpr(FC1_CHUNKS):
                                     bar = misc + B_FULL + 8 * c
-                                    P.mbarrier_arrive_expect_tx(bar, BIG)
+                                    P.mbarrier_arrive_expect_tx(bar, self.fc1_wait)
                                     self.fc1_chunk(
                                         tmap.get_ptr().toint(), sf13, base + OFF_RING + c * BIG,
                                         e0, q0, crank, c, bar, policy,
@@ -4749,7 +4797,7 @@ class Nvfp4MoeSmallM_Flash:
                                     q1 = next_block % self.q_groups
                                     for c in cutlass.range_constexpr(2):
                                         bar = misc + B_FULL + 8 * (FC1_CHUNKS + c)
-                                        P.mbarrier_arrive_expect_tx(bar, BIG)
+                                        P.mbarrier_arrive_expect_tx(bar, self.fc1_wait)
                                         self.fc1_chunk(
                                             tmap.get_ptr().toint(), sf13, base + OFF_RING + (2 + c) * BIG,
                                             e1, q1, crank, c, bar, policy,
@@ -5121,6 +5169,7 @@ class Nvfp4MoeSmallM_H54M6(Nvfp4MoeSmallM_Flash):
     early_fc1 = True
 
     def __init__(self, *args, **kwargs):
+        pipeline = kwargs.pop("tp16_pipeline", False)
         super().__init__(*args, **kwargs)
         if agentx.TP8_C1:
             if (
@@ -5158,6 +5207,18 @@ class Nvfp4MoeSmallM_H54M6(Nvfp4MoeSmallM_Flash):
                 or self.h127 not in (8, 40)
             ):
                 raise ValueError("H54 early FC1 requires TP4 q_acc=1, two FC1 chunks, XPRE, depth 3 and staged scales")
+
+        if pipeline:
+            if not (
+                agentx.TP16_C1 and self.inter == 128 and self.fixed_recv and self.h127 == 40
+                and self.fast_pack and self.fuse_quant and not self.fused_route
+            ):
+                raise ValueError("The H54 pipeline requires the TP16 C1 fixed-receive M6 specialization")
+            # H54 stages X once. Neither XREADY nor XFREE participates in
+            # this schedule, leaving four one-arrival barriers for scale data.
+            assert B_XREADY + RING * 8 == B_SFX_FREE
+            self.tp16_pipeline = True
+            self.fc1_wait = 32768
 
 
 class Fp32ZeroToBf16:

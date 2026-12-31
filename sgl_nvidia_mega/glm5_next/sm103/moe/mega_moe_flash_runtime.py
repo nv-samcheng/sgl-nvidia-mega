@@ -465,6 +465,21 @@ class MegaMoeFlashRuntime:
             and torch.cuda.get_device_capability(device) == (10, 3)
         )
         self.early_fc1_h127 = 40 if skip not in os.environ or _env_flag(skip) else 8
+        self.tp16_pipeline = (
+            agentx.TP16_C1
+            and self.early_fc1
+            and self.early_tp16
+            and self.early_fc1_h127 == 40
+            and self.nclusters == 36
+            and _env_flag("SGLANG_NVIDIA_MEGA_H54_PIPELINE_TP16")
+        )
+        # Only change the launch grid of the qualified M6 engine.
+        # Floor of 32 clusters keeps the fixed receive schedule within three units.
+        self.tp16_pipeline_clusters = (
+            32
+            if self.tp16_pipeline and _env_flag("SGLANG_NVIDIA_MEGA_H54_PIPELINE_TP16_GRID32")
+            else self.nclusters
+        )
         if not agentx.C1:
             # At 32 or more clusters, 256 tiles * four groups per tile
             # need at most 32 groups or 64 units per cluster.
@@ -690,8 +705,10 @@ class MegaMoeFlashRuntime:
                     make_fake_stream(),
                 )
             else:
+                pipeline = self.tp16_pipeline and early_fc1 and inter == 128 and q_acc == 1
                 fn = cute.compile(
                     engine(
+                        **({"tp16_pipeline": True} if pipeline else {}),
                         inter=key[0],
                         q_acc=key[1],
                         swiglu_limit=key[2],
@@ -728,6 +745,12 @@ class MegaMoeFlashRuntime:
                     Int32(self.nclusters),
                     make_fake_stream(),
                 )
+                if pipeline:
+                    logger.info(
+                        "H54 TP16 direct row0 split scales compiled for M=6 (%d clusters, h127=%d)",
+                        self.tp16_pipeline_clusters,
+                        self.early_fc1_h127,
+                    )
             self._engine_cache[key] = fn
         return fn
 
@@ -787,7 +810,7 @@ class MegaMoeFlashRuntime:
                     logger.info(
                         "H54 early FC1 enabled for TP%d M=6 (%d clusters, h127=%d)",
                         2048 // inter,
-                        self.nclusters,
+                        self.tp16_pipeline_clusters if inter == 128 else self.nclusters,
                         self.early_fc1_h127,
                     )
                 else:
@@ -1250,6 +1273,7 @@ class MegaMoeFlashRuntime:
             out_slice = self.out_fp32[:m]
             fp = self.fast_pack and m <= MOE_FP_MAX_M
             early_fc1 = False
+            launch_clusters = self.nclusters
 
             if topk_ids is not None and topk_weights is not None:
                 ids_arg = topk_ids.to(torch.int32).contiguous()
@@ -1275,6 +1299,8 @@ class MegaMoeFlashRuntime:
                     )
                 xp = self.xpre and fq and fp
                 early_fc1 = self._early_fc1_serves(inter, m, xp)
+                if early_fc1 and inter == 128 and qa == 1:
+                    launch_clusters = self.tp16_pipeline_clusters
                 eng = self._get_engine(
                     inter, qa, swiglu_limit, False, False, False, fq, None, fp, xp,
                     early_fc1=early_fc1,
@@ -1282,15 +1308,15 @@ class MegaMoeFlashRuntime:
                 if early_fc1 and not getattr(self, "_h54_m6_dispatch_logged", False):
                     if agentx.TP4_C1:
                         logger.info("H54 TP4 M6 expert dispatch xdb_q6_pf4_sf (%d clusters, h127=%d)",
-                                    self.nclusters, self.early_fc1_h127)
+                                    launch_clusters, self.early_fc1_h127)
                     elif agentx.TP8_C1:
                         logger.info("H54 TP%d M6 expert dispatch %s (%d clusters, h127=%d)",
                                     2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "row0",
-                                    self.nclusters, self.early_fc1_h127)
+                                    launch_clusters, self.early_fc1_h127)
                     else:
                         logger.info("H54 TP%d M6 expert dispatch %s (%d clusters, h127=%d)",
                                     2048 // inter, "xdb_q6_pf4_sf" if inter == 512 else "i128_slotsdense",
-                                    self.nclusters, self.early_fc1_h127)
+                                    launch_clusters, self.early_fc1_h127)
                     self._h54_m6_dispatch_logged = True
                 if self.union_stats is not None:
                     self.union_stats.record(self.ids_buf, m)
@@ -1348,15 +1374,15 @@ class MegaMoeFlashRuntime:
                 Int64(out_slice.data_ptr()),
                 Int64(layer.w13_weight_scale.data.data_ptr()),
                 Int64(prepared.fc2_records.data_ptr()),
-                Int32(self.nclusters),
+                Int32(launch_clusters),
                 cstr,
             )
             if early_fc1:
                 agentx.log_dispatch_once(
-                    "h54_early_fc1", __file__, inter=inter, rows=m, qa=qa, clusters=self.nclusters,
+                    "h54_early_fc1", __file__, inter=inter, rows=m, qa=qa, clusters=launch_clusters,
                 )
             if self.union_dump is not None:
-                self.union_dump.snap(layer, 4 * self.nclusters)
+                self.union_dump.snap(layer, 4 * launch_clusters)
             return out_slice
 
     def finalize_fp32_to_bf16(
