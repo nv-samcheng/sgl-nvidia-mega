@@ -90,6 +90,12 @@ typedef unsigned short u16;
 #define NCORE (2 * NH)      /* H90: a 2-CTA cluster per head (V rows, AB entries and norm tokens split) */
 #elif defined(C32)
 #define NCORE 32
+#elif defined(SPLIT_HEAD)
+#if !defined(EARLY_QK) || !defined(HEAD_OUT) || !defined(VBG) || !defined(SKIP4) || !defined(SMALL_GRID)
+#error "TP16 SPLIT_HEAD requires compact M6 with early Q/K"
+#endif
+static_assert(TT == 6 && NH == 4 && NCTA == 136 && GLM53_C1_TP == 16);
+#define NCORE 8
 #elif NH == 4
 #define NCORE 4
 #elif NH == 8
@@ -115,6 +121,11 @@ typedef unsigned short u16;
 #define HPC 1
 #define HDONE (2 * NH)      /* heads-done units per launch (each pair CTA adds 1) */
 #define CORE_H0(b) (((b) - NS) >> 1)
+#elif defined(SPLIT_HEAD)
+#define HPC 1
+#define HDONE NH
+#define CORE_H0(b) (((b) - NS) >> 1)
+#define CORE_PART(b) (((b) - NS) & 1)
 #else
 #define HPC (NH / NCORE)
 #define HDONE NH
@@ -560,6 +571,14 @@ struct Args {
 #endif  // GLM53_C1_TP
 // reloading the transposed halfwords in the original tensor-core order.
 #define OTAG (PTAG ^ 0x80000000u)
+#ifdef SPLIT_HEAD
+// SPLIT_HEAD runs only at M6. P reserves twelve floats per channel for
+// up to seven tokens. M6 uses eight for the input packets. Keep the input
+// packets immutable until both CTAs finish and write disjoint tagged
+// outputs in the remaining storage, including on every padded launch.
+static_assert(NQKV * 8 + 2 * DD * 4 <= NQKV * 12);
+#define SPLIT_DST(PTR,h,c,p) ((PTR) + NQKV * 8 + (((p) * DD + (h) * 128 + (c)) * 4))
+#endif
 static __device__ __forceinline__ uint4 read128(const float* src) {
   uint4 u;
   asm volatile("{ .reg .b128 r; ld.relaxed.gpu.global.b128 r, [%4]; mov.b128 {%0,%1,%2,%3}, r; }"
@@ -579,6 +598,35 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 #else
   static_assert(TT == 6 && NH == 16 && HPC == 1);
 #endif  // GLM53_C1_TP
+#ifdef SPLIT_HEAD
+  static_assert(count == 4 && DD == 512);
+  uint4 packets[count * 2] = {};
+  if (!padded) {
+    const float* src[count * 2];
+#pragma unroll
+    for (int i = 0; i < count * 2; ++i) {
+      src[i] = SPLIT_DST(a.P, head, lane + 32 * (i % count), i / count);
+      packets[i] = read128(src[i]);
+    }
+    for (;;) {
+      u32 stale = 0;
+#pragma unroll
+      for (int i = 0; i < count * 2; ++i) stale |= packets[i].w ^ OTAG;
+      if (!stale) break;
+#pragma unroll
+      for (int i = 0; i < count * 2; ++i) if (packets[i].w != OTAG) packets[i] = read128(src[i]);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < count; ++i) {
+    // All unused payload words are zero. Keep them live because the
+    // SM103 PTX assembler can otherwise split a b128 read into independent
+    // 32-bit tag and data loads. Verify the final load width in SASS.
+    const uint4 lead = packets[i], trail = packets[i + count];
+    ((uint4*)xs)[head * 128 + lane + 32 * i] =
+        make_uint4(lead.x, lead.y, trail.x | trail.y | trail.z, lead.z);
+  }
+#else
   uint4 r[count];
 #pragma unroll
   for (int i = 0; i < count; ++i) r[i] = uint4{};
@@ -625,6 +673,7 @@ static __device__ __forceinline__ void read_out(const Args& a, int gen, u16* xs,
 #endif
 #endif  // GLM53_C1_TP
   }
+#endif  // SPLIT_HEAD
   __syncwarp();
 }
 #endif
@@ -1606,6 +1655,10 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
   } else if (warp < 8 && CORE_H0(bid) < NH) {
     // ======================= core CTA: heads h0 .. h0+HPC-1 (PAIR: half of head h0) =======================
     const int h0 = CORE_H0(bid);
+#ifdef SPLIT_HEAD
+    const int part_out = CORE_PART(bid);
+    const bool tail = part_out != 0;
+#endif
     float* s_fa = (float*)smem;                       // [TT][128]
     float* s_ga = s_fa + TC * 128;                    // [TT][128]
     float* hb = s_ga + TC * 128;                      // per-head blocks
@@ -1928,7 +1981,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     TS(10);
     }
 #else
-    // ---------------- one CTA per HPC heads ----------------
+    // ---------------- SPLIT_HEAD uses two independent CTAs per head, otherwise one CTA per HPC heads ----------------
     const int j = tid >> 1, half = tid & 1;
     if (padded) {
 #if GLM53_C1_TP != 4
@@ -1944,13 +1997,22 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif  // GLM53_C1_TP
       for (int i = tid; i < TT * HPC * 128; i += 256) {
         const int t = i / (HPC * 128), cc = i % (HPC * 128);
+#ifdef SPLIT_HEAD
+        if (!tail)
+#endif
         onb[(u64)t * DD + h0 * 128 + cc] = 0;
       }
+#ifdef SPLIT_HEAD
+      if (tid < 128) write128(SPLIT_DST(P,h0,tid,part_out), 0u, 0u, 0u, OTAG);
+#endif
 #ifdef LON
       for (int i = tid; i < 6 * HPC * 128; i += 256) onc[(u64)(i / (HPC * 128)) * DD + h0 * 128 + i % (HPC * 128)] = (u16)ON_SENT;
 #endif
       SYNC();
 #ifndef LON
+#ifdef SPLIT_HEAD
+      if (!tail)
+#endif
       if (tid == 0) red_release_add(ctl + 32, HPC);
 #endif
     } else {
@@ -2098,6 +2160,9 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           const float gv = sigm(Ah[hh] * (bfr(cf[r]) + dtr[hh][r >> 1]));
           const float ld = a.lower_bound * gv;
           S_DEC(hh)[t * 128 + ch] = __expf(ld);
+#ifdef SPLIT_HEAD
+          if (!tail)
+#endif
           gp[t * a.rg_t + ch] = ld;
         }
       }
@@ -2294,6 +2359,33 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
     TS(14);
     // U_t, O_t per V row (state rows in registers)
+#ifdef SPLIT_HEAD
+    // Leading CTA  U0 U1 U2 U3 O0 O1 O2 O3
+    // Trailing CTA U0 U1 U2 U3 U4 U5 O4 O5
+    // U is required for every earlier delta. O is token-local. Every FP32
+    // FMA and both reductions retain the original per-result order.
+    const float4* kd4 = (const float4*)S_KQD(0);
+    const int panel = tail ? 4 : 6;
+    const int right = tail ? 10 : 8;
+    float acc[8][2] = {};
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+      const int e4 = 2 * i + half;
+#pragma unroll
+      for (int t = 0; t < 8; ++t) {
+        const int col = t < 4 ? t : (t < 6 ? panel + (t - 4) : right + (t - 6));
+        const float4 kv = kd4[col * 32 + e4];
+        ffma2(acc[t][0], acc[t][1], S[0][4*i], S[0][4*i+1], kv.x, kv.y);
+        ffma2(acc[t][0], acc[t][1], S[0][4*i+2], S[0][4*i+3], kv.z, kv.w);
+      }
+    }
+    float dot[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+      const float z = acc[t][0] + acc[t][1];
+      dot[t] = z + __shfl_xor_sync(0xffffffffu, z, 1);
+    }
+#else
     float U[HPC][TT], O[HPC][TT];
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
@@ -2318,6 +2410,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
       for (int t = 0; t < TT; ++t) { U[hh][t] += __shfl_xor_sync(0xffffffffu, U[hh][t], 1); O[hh][t] += __shfl_xor_sync(0xffffffffu, O[hh][t], 1); }
     }
+#endif
     TS(11);
 #if defined(PB) || defined(PACKED_AB)
 #if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
@@ -2387,6 +2480,23 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #endif
 #endif  // GLM53_C1_TP
       const float* ab = S_AB(hh);
+#ifdef SPLIT_HEAD
+#pragma unroll
+      for (int t = 0; t < TT; ++t) {
+        if (t < 4 || tail) {
+          float ut = dot[t];
+#pragma unroll
+          for (int s0 = 0; s0 < t; ++s0) ut += dl[hh][s0] * ab[A_INDEX(t, s0)];
+          dl[hh][t] = (vv[t] - ut) * bt[t];
+        }
+        if ((t >= 4) == tail) {
+          float ot = dot[t < 4 ? t + 4 : t + 2];
+#pragma unroll
+          for (int s0 = 0; s0 <= t; ++s0) ot += dl[hh][s0] * ab[B_INDEX(t, s0)];
+          if (half == 0) S_O(hh)[t * 128 + j] = ot;
+        }
+      }
+#else
 #pragma unroll
       for (int t = 0; t < TT; ++t) {
         float ut = U[hh][t];
@@ -2398,6 +2508,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         for (int s0 = 0; s0 <= t; ++s0) ot += dl[hh][s0] * ab[B_INDEX(t, s0)];
         if (half == 0) S_O(hh)[t * 128 + j] = ot;
       }
+#endif
     }
 #if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #if defined(GOFF) && !defined(VBG)
@@ -2417,6 +2528,9 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     // gated RMSNorm per (head, token); write On; release the head flags
     for (int task = warp; task < TT * HPC; task += 8) {
       const int hh = task / TT, t = task % TT;
+#ifdef SPLIT_HEAD
+      if ((t >= 4) != tail) continue;
+#endif
       float ss = 0.f;
 #pragma unroll
       for (int e = 0; e < 4; ++e) { const float a_ = S_O(hh)[t * 128 + lane + 32 * e]; ss += a_ * a_; }
@@ -2441,9 +2555,19 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #ifdef HEAD_OUT
     if (tid < 128) {
       const u16* u = (const u16*)S_KR(0) + tid;
+#ifdef SPLIT_HEAD
+      // Separate byte ranges per CTA, both generation-stamped and word aligned.
+      if (tail) write128(SPLIT_DST(P,h0,tid,1), (u32)u[512] | ((u32)u[640] << 16), 0u, 0u, OTAG);
+      else write128(SPLIT_DST(P,h0,tid,0), (u32)u[0] | ((u32)u[128] << 16),
+                    (u32)u[256] | ((u32)u[384] << 16), 0u, OTAG);
+#else
       write128(P + h0 * 128 * 8 + 4 * tid, (u32)u[0] | ((u32)u[128] << 16),
                (u32)u[256] | ((u32)u[384] << 16), (u32)u[512] | ((u32)u[640] << 16), OTAG);
+#endif
     }
+#endif
+#ifdef SPLIT_HEAD
+    if (!tail)
 #endif
     if (tid == 0) red_release_add(ctl + 32, HPC);
 #endif
@@ -2617,7 +2741,7 @@ def stream_smem(stages: int, tokens: int) -> int:
 
 
 def ncore_of(defs, heads: int = 16) -> int:
-    if "PAIR" in defs:
+    if "PAIR" in defs or "SPLIT_HEAD" in defs:
         return 2 * heads
     if "C32" in defs:
         return 32
@@ -2638,6 +2762,8 @@ def core_smem(heads: int, ncore: int, tokens: int = 6) -> int:
 def flags_for_tokens(tokens: int, flags: tuple) -> tuple:
     """H101: the compile flags of a T-token build. T=7 always carries PB and GOFF; it refuses T7_REFUSED."""
     if int(tokens) != 6:
+        if "SPLIT_HEAD" in flags:
+            raise ValueError("SPLIT_HEAD is fixed to six tokens")
         flags = tuple(f for f in flags if f != "EARLY_QK")
         if agentx.TP4_C1:
             flags = tuple(f for f in flags if f not in _TP4_VERIFY6 and f not in _PACKET6_SYNC and f not in _O_TRANSPOSE)
@@ -2693,11 +2819,16 @@ _TP16_COMPACT = ("SKIP4", "VBG=1", "SMALL_GRID")
 def _grid_size(sms: int, heads: int, flags: tuple) -> int:
     """The JIT ticket divisor must match the actual launch grid."""
     if "SMALL_GRID" not in flags:
+        if "SPLIT_HEAD" in flags:
+            raise ValueError("SPLIT_HEAD requires the compact launch")
         return sms
     if not (agentx.TP16_C1 and heads == 4 and sms >= 132 and "ONE_TICKET" in flags):
         raise ValueError("compact KDA requires TP16 with four heads and 132 resident CTAs")
-    # 128 stream CTAs, two 16-row output tiles each, plus four recurrent CTAs.
-    return 132
+    # 128 stream CTAs, two 16-row output tiles each, plus four or eight recurrent CTAs.
+    grid = 136 if "SPLIT_HEAD" in flags else 132
+    if sms < grid:
+        raise ValueError(f"compact KDA requires {grid} resident CTAs")
+    return grid
 
 
 def default_defs(heads: int) -> tuple:
@@ -2752,6 +2883,8 @@ def default_defs(heads: int) -> tuple:
                         defs += _TP16_COMPACT
                         if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_EARLY_QK") == "1":
                             defs += ("EARLY_QK",)
+                            if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP16_SPLIT_HEAD") == "1":
+                                defs += ("SPLIT_HEAD",)
                 elif staging == "2":
                     defs += _TMA_ROW
     return defs
@@ -2802,6 +2935,7 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
         if "SMALL_GRID" in flags:
             # The full flag list is hashed by jit.compile_source.
             tag = "_compact_vbg_skip4" + ("_eqk" if "EARLY_QK" in flags else "")
+            tag += "_split" if "SPLIT_HEAD" in flags else ""
             tag += "_mc16" if "MCAST16" in flags else ""
         tag += f"_cta{grid}"
     cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
@@ -2818,6 +2952,10 @@ def check_h90_flags(heads: int, flags) -> None:
     """H90 options: PB (batched tagged polls, static AB indexing, S_AB barrier), GOFF (output gate on warps 8-9),
     LON (Lamport On, per-warp o_proj start), PAIR (2-CTA cluster per head; needs PB and GOFF). All bit-exact."""
     f = set(flags)
+    if "SPLIT_HEAD" in f:
+        required = set(_TP16_COMPACT) | {"ONE_TICKET", "HEAD_OUT", "EARLY_QK", "O_TRANSPOSE_X4", "PARALLEL_X"}
+        if not (agentx.TP16_C1 and heads == 4 and required <= f):
+            raise ValueError("SPLIT_HEAD requires four heads and the TP16 compact early-Q/K schedule")
     if agentx.TP8_C1:
         if "ONE_TICKET" in f and (
             "EXITF2" not in f or heads not in (8, 16) or f & {"PAIR", "LON", "NOTICKET", "DYNT"}
@@ -2961,7 +3099,7 @@ class KdaPersistLayer:
         if agentx.TP16_C1:
             if H == 4 and (not 128 <= self.ns <= 256 or
                            # Allow the bitwise reference to retain its original full grid.
-                           not (set(default_defs(4)) - set(_TP16_COMPACT) - {"EARLY_QK"}) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
+                           not (set(default_defs(4)) - set(_TP16_COMPACT) - {"EARLY_QK", "SPLIT_HEAD"}) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
                            or os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") != "1"):
                 raise ValueError("four-head KDA requires the opt-in fused M6 schedule and 128..256 stream CTAs")
         if agentx.TP8_C1:
