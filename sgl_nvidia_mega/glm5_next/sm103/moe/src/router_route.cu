@@ -47,6 +47,11 @@
 #else
 #define RR_SHARED_PREFETCH 0
 #endif
+#ifndef RR_GATE_V8
+// 1 uses 32-byte loads and defers the cluster wait. 2 also releases PDL
+// dependents immediately after the producer wait.
+#define RR_GATE_V8 0
+#endif
 #ifndef RR_GATE_WARP
 #define RR_GATE_WARP 0
 #endif
@@ -156,6 +161,14 @@ __device__ __forceinline__ void LoadWords(Words& r, const unsigned short* p) {
 #if RR_ROUTE_PRELOAD
 // Keep these reads of immutable router weights ahead of the producer wait.
 // In the stock build ptxas can sink ordinary read-only loads past ACQBULK.
+#if RR_GATE_WARP && RR_GATE_V8
+__device__ __forceinline__ void PreloadAlignedWeights(Words& r, const unsigned short* p) {
+  asm volatile("ld.global.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+               : "=r"(r.w[0]), "=r"(r.w[1]), "=r"(r.w[2]), "=r"(r.w[3]),
+                 "=r"(r.w[4]), "=r"(r.w[5]), "=r"(r.w[6]), "=r"(r.w[7])
+               : "l"(p) : "memory");
+}
+#endif
 __device__ __forceinline__ void PreloadWeights(Words& r, const unsigned short* p) {
   asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                : "=r"(r.w[0]), "=r"(r.w[1]), "=r"(r.w[2]), "=r"(r.w[3]) : "l"(p) : "memory");
@@ -495,11 +508,25 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
       w + static_cast<unsigned long long>(tile * kTileN + g) * kK + rank * kSliceK + t * 16;
   const float bvs = __ldg(bias + threadIdx.x);
   Words w_reg[8][2];
+#if RR_GATE_V8
+  // Each lane reads 16 BF16s. Every offset from w is a multiple of 32 bytes.
+  // Keep the 16-byte load path for admissible sliced weights.
+  if ((reinterpret_cast<unsigned long long>(w) & 31ull) == 0) {
 #pragma unroll
-  for (unsigned int c = 0; c < 8; ++c) {
+    for (unsigned int c = 0; c < 8; ++c) {
 #pragma unroll
-    for (unsigned int hh = 0; hh < 2; ++hh)
-      PreloadWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+      for (unsigned int hh = 0; hh < 2; ++hh)
+        PreloadAlignedWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+    }
+  } else
+#endif
+  {
+#pragma unroll
+    for (unsigned int c = 0; c < 8; ++c) {
+#pragma unroll
+      for (unsigned int hh = 0; hh < 2; ++hh)
+        PreloadWeights(w_reg[c][hh], w_row + hh * 8 * kK + c * kChunkK);
+    }
   }
 #if RR_SHARED_PREFETCH
   if (num_tokens == 6 && shared_up != nullptr && shared_down != nullptr) {
@@ -515,9 +542,16 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
   asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#if !RR_GATE_V8
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+#endif
   asm volatile("griddepcontrol.wait;" ::: "memory");
   if (threadIdx.x == 0) RR_STAMP(1);
+#if RR_GATE_V8 == 2
+  // X is available after the wait. The dependent can stage X now, and
+  // waits for router completion before consuming expert IDs or weights.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   // One global read per vector and CTA. Eight rows, each 512 values.
   constexpr unsigned int kVecs = kTokens * (kSliceK / 8);
 #pragma unroll
@@ -534,7 +568,9 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
   __syncthreads();
   const unsigned short* const xr = s_x + g * kXStride + t * 16;
   if (threadIdx.x == 0) RR_STAMP(2);
+#if RR_GATE_V8 != 2
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
   float sums[4] = {};
 #pragma unroll
   for (unsigned int u = 0; u < 4; ++u) {
@@ -552,6 +588,11 @@ extern "C" __global__ __launch_bounds__(kThreads, 1) void glm5_router_route(
     }
   }
   if (threadIdx.x == 0) RR_STAMP(3);
+#if RR_GATE_V8
+  // Everything between arrive and wait is CTA-local. Synchronize the
+  // mbarrier initialization before the first remote store.
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+#endif
   const unsigned int inbox = ToShared(s_in) + (rank * kN + half * kHalfN) * 4u;
   // Each lane writes expert g and g+8 as a pair. The recipient inverts
   // this permutation within its 16-expert tile before the ordered fold.

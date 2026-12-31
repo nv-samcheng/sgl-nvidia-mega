@@ -117,6 +117,7 @@ else:
         preload: bool = False,
         gate_warp: bool = False,
         shared_prefetch: bool = False,
+        gate_v8: int = 0,
     ):
         device = torch.device("cuda", device_index)
         with torch.cuda.device(device):
@@ -135,6 +136,10 @@ else:
                 if not preload:
                     raise ValueError("Gate warp schedule requires the SM103 preloaded verification path")
                 options += ("-DRR_GATE_WARP=1",)
+            if gate_v8:
+                if not gate_warp or gate_v8 not in (1, 2):
+                    raise ValueError("Gate V8 modes 1 and 2 require the SM103 nine-warp H54 schedule")
+                options += (f"-DRR_GATE_V8={gate_v8}",)
             if shared_prefetch:
                 if not gate_warp:
                     raise ValueError("Shared prefetch requires the nine-warp H54 verification path")
@@ -231,12 +236,23 @@ class FusedRouterRoute:
             self.shared_prefetch = self.gate_warp and os.environ.get(
                 f"SGLANG_NVIDIA_MEGA_VERIFY_GATE_TP{agentx.C1_TP}_PREFETCH", ""
             ).strip() == "1"
+            self.gate_v8 = 0
+            if self.gate_warp:
+                policy = os.environ.get("SGLANG_NVIDIA_MEGA_VERIFY_GATE_V8", "").strip()
+                if policy in ("1", "2"):
+                    self.gate_v8 = int(policy)
             self._shared_logged = False
             self.kernels = {
-                mt: load_router_route(idx, mt, prof, fast_topk, self.verify, self.preload, self.gate_warp, self.shared_prefetch)
+                mt: load_router_route(
+                    idx, mt, prof, fast_topk, self.verify, self.preload, self.gate_warp, self.shared_prefetch,
+                    self.gate_v8,
+                )
                 for mt in (1, 2)
                 if 8 * (mt - 1) < self.max_rows
             }
+
+            if self.gate_v8:
+                logger.info("H54 SM103 guarded gate V8 mode %d built for M %d..%d", self.gate_v8, min_rows, max_rows)
 
     @staticmethod
     def why_not(gate, bias: Optional[torch.Tensor]) -> str:
