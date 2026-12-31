@@ -1957,7 +1957,8 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #ifdef EARLY_QK
     // The stream CTA publishes two tagged packets per Q or K channel.
     // The early read is usable only after checking both generation tags.
-    static_assert(TT == 6 && HPC == 1 && NH == 4 && GLM53_C1_TP == 16);
+    static_assert(TT == 6 && HPC == 1 && ((NH == 4 && GLM53_C1_TP == 16) ||
+                                               (NH == 8 && GLM53_C1_TP == 8)));
     const int qk_row = ((tid & 128) ? DD : 0) + h0 * 128 + (tid & 127);
     const float* qk_src = P + (u64)qk_row * 8;
     float4 early0, early1;
@@ -2739,6 +2740,9 @@ def default_defs(heads: int) -> tuple:
                     defs += _TMA_ROW
                 if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP8_VB") == "1":
                     defs += ("VBG=1",)
+                    if (staging == "2" and "O_TRANSPOSE_X4" in defs and
+                            os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP8_EARLY_QK") == "1"):
+                        defs += ("EARLY_QK",)
         else:
             if heads == 4 and "HEAD_OUT" in defs and "ONE_TICKET" in defs:
                 staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP16")
@@ -2782,7 +2786,7 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
         tag = "".join("_" + aliases.get(d, d.lower()) for d in flags)
     elif agentx.TP8_C1:
         # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
-        aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST8": "mc8", "VBG=1": "vb1", "PARALLEL_X": "px"}
+        aliases = {"O_TRANSPOSE": "ot", "O_TRANSPOSE_X4": "ot4", "MCAST8": "mc8", "VBG=1": "vb1", "PARALLEL_X": "px", "EARLY_QK": "eqk"}
         tag = "".join("_" + aliases.get(d, d.lower().replace("start=", "s").replace("=", "")) for d in flags)
     elif agentx.TP16_C1:
         # Leave room for JIT cache hashes and process IDs on 255-byte filesystems.
@@ -2966,7 +2970,7 @@ class KdaPersistLayer:
                 # ticket and width handling before the layer is used.
                 if H == 8 and "ONE_TICKET" in self.defs:
                     self.defs = tuple(f for f in self.defs if f not in
-                                      _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET","VBG=1"))
+                                      _TP4_VERIFY6 + _PACKET6_SYNC + _O_TRANSPOSE + _TMA_GATE + _TMA_ROW + ("ONE_TICKET","VBG=1","EARLY_QK"))
                 # A third output tile would overwrite a live ring slot.
                 self.defs = tuple(f for f in self.defs if f not in ("DUAL_O", "DUAL_O_PRELOAD"))
         elif agentx.TP16_C1:
