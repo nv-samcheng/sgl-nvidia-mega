@@ -528,6 +528,9 @@ int64_t mnnvl8_ring_bytes(int64_t max_m) {
 
 void init_mnnvl8_ring(int64_t ring_id, int64_t rank, int64_t max_m, const std::vector<int64_t>& peer_ptrs,
                       int64_t mcast_ptr) {
+#ifdef ARMHC_TP8_SLOT_POLL
+    TORCH_CHECK(max_m == oneshot_ar_mhc::kMc8Rows, "TP8 specialized relay requires 32 rows per lane");
+#endif
     TORCH_CHECK(ring_id >= 0 && ring_id < 4, "ring_id out of range");
     TORCH_CHECK(rank >= 0 && rank < 8 && peer_ptrs.size() == 8, "need rank in [0, 8) and 8 peer pointers");
     IpcRingState& st = g_rings[ring_id];

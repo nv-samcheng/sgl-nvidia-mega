@@ -89,6 +89,13 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     ):
         flags.append("-DARMHC_TP16_SLOT_POLL=1")
         name += "_tp16_slotpoll"
+    if (
+        agentx.TP8_C1
+        and source_file == "oneshot_ar_mhc_sm103.cu"
+        and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP8_SLOT_POLL") == "1"
+    ):
+        flags.append("-DARMHC_TP8_SLOT_POLL=1")
+        name += "_tp8_slotpoll"
     return load_sm103_cpp_extension(
         name=name,
         build_subdir=name,

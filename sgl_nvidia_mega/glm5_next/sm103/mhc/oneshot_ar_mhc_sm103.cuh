@@ -39,6 +39,14 @@ constexpr int kRowVecs = kHidden / 8;     // 512 uint4s per row
 constexpr uint32_t kSentU16 = 0x8000u;    // -0.0bf16 sentinel
 constexpr uint32_t kSentU32 = 0x80008000u;
 constexpr uint32_t kPollTimerStride = 16;
+#if GLM53_C1_TP == 8 && defined(ARMHC_TP8_SLOT_POLL)
+// The TP8 multicast relay maps four slots, each with one lane per sender.
+// init_mnnvl8_ring checks this geometry before any graph captures the buffers.
+constexpr int kMc8Rows = 32;
+constexpr int64_t kMc8Lane = kMc8Rows * kRowVecs;
+constexpr int64_t kMc8Slot = 8 * kMc8Lane;
+#endif
+
 #ifdef ARMHC_TP16_SLOT_POLL
 
 #if GLM53_C1_TP == 16
@@ -2097,10 +2105,18 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 #elif GLM53_C1_TP == 8
         if constexpr (!kPresend) {
             const uint4 v = tp4_canon(pre_local);
+#ifdef ARMHC_TP8_SLOT_POLL
+            const int64_t off = static_cast<int64_t>(pre_step & 3u) * (kReceive ? kMc8Slot : p.slot_stride_u4) + vec_off;
+#else
             const int64_t off = static_cast<int64_t>(pre_step & 3u) * p.slot_stride_u4 + vec_off;
+#endif
             if constexpr (kWorldSize == 8) {
                 // H80 multicast only. Each sender writes its own lane.
+#ifdef ARMHC_TP8_SLOT_POLL
+                multimem_st_sys_u4(p.mc_buf + off + static_cast<int64_t>(p.rank) * kMc8Lane, v);
+#else
                 multimem_st_sys_u4(p.mc_buf + off + static_cast<int64_t>(p.rank) * p.lane_stride_u4, v);
+#endif
             } else {
                 st_sys_u4(p.peer_buf[0] + off, v);
                 st_sys_u4(p.peer_buf[1] + off + p.lane_stride_u4, v);
@@ -2113,10 +2129,18 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             smem_hi[lane] = pre_local;
             asm volatile("barrier.cta.arrive 4, %0;" :: "n"(kDualRx ? 96 : 64) : "memory");
             const uint4 marker = make_uint4(kSentU32, kSentU32, kSentU32, kSentU32);
+#ifdef ARMHC_TP8_SLOT_POLL
+            const int64_t clear = static_cast<int64_t>((pre_step + 2u) & 3u) * kMc8Slot + vec_off;
+#else
             const int64_t clear = static_cast<int64_t>((pre_step + 2u) & 3u) * p.slot_stride_u4 + vec_off;
+#endif
             #pragma unroll
             for (int r = 0; r < 8; ++r)
+#ifdef ARMHC_TP8_SLOT_POLL
+                st_sys_u4(p.my_buf + clear + static_cast<int64_t>(r) * kMc8Lane, marker);
+#else
                 st_sys_u4(p.my_buf + clear + static_cast<int64_t>(r) * p.lane_stride_u4, marker);
+#endif
         }
     }
     if (kReceive && (warp == 6 || (kDualRx && warp == 7))) {
@@ -2126,20 +2150,51 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         const int first = kDualRx && warp == 7 ? 4 : 0;
         const int64_t vec = static_cast<int64_t>(t) * kRowVecs + cr * (kClSlice / 8) + lane;
         const uint32_t epoch = ld_acquire_gpu_u32(p.row_steps + t);
+#ifdef ARMHC_TP8_SLOT_POLL
+        const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * kMc8Slot + vec
+                         + static_cast<int64_t>(first) * kMc8Lane;
+#else
         const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * p.slot_stride_u4 + vec
                          + static_cast<int64_t>(first) * p.lane_stride_u4;
+#endif
         uint4 rq[count];
         const uint32_t todo = ((0xffu & ~(1u << p.rank)) >> first) & ((1u << count) - 1u);
         #pragma unroll
         for (int r = 0; r < count; ++r) {
+#ifdef ARMHC_TP8_SLOT_POLL
+            if (r + first != p.rank) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * kMc8Lane);
+#else
             if (r + first != p.rank) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * p.lane_stride_u4);
+#endif
             else rq[r] = make_uint4(0u, 0u, 0u, 0u);
         }
         asm volatile("barrier.cta.sync 4, %0;" :: "n"(kDualRx ? 96 : 64) : "memory");
         #pragma unroll
         for (int r = 0; r < count; ++r)
             if (r + first == p.rank) rq[r] = smem_hi[lane];
+#ifdef ARMHC_TP8_SLOT_POLL
+        // Test every BF16 half for the same -0 sentinel as ppoll2_wait.
+        // A completed sender is never reloaded. Only the readiness masks
+        // use packed integer operations, leaving rank-order FP32 math intact.
+        PollDeadline rx_dl;
+        uint32_t pending = todo;
+        for (;;) {
+            uint32_t missing = 0;
+            #pragma unroll
+            for (int r = 0; r < count; ++r) {
+                missing |= (tp4_missing(rq[r]) & kSentU32) ? (1u << r) : 0u;
+            }
+            pending &= missing;
+            if (!pending) break;
+            if (rx_dl.expired(p.deadline_ns)) __trap();
+            #pragma unroll
+            for (int r = 0; r < count; ++r) {
+                if ((pending >> r) & 1u) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * kMc8Lane);
+            }
+        }
+#else
         ppoll2_wait<count>(rq, base, p.lane_stride_u4, todo, p.deadline_ns);
+#endif
         // Keep the original rank 0..7 FP32 recurrence. Warp 6 passes the
         // exact 8-float partial across barrier 5 after consuming ranks 0..3.
         float acc[8] = {};
