@@ -561,6 +561,9 @@ int64_t mnnvl16_ring_bytes(int64_t rows) {
 }
 
 void init_mnnvl16_ring(int64_t ring_id, int64_t rank, int64_t rows, int64_t local, int64_t mc) {
+#ifdef ARMHC_TP16_SLOT_POLL
+    TORCH_CHECK(rows == oneshot_ar_mhc::kMc16Rows, "TP16 multicast ring requires eight rows per lane");
+#endif
     const int64_t nbytes = mnnvl16_ring_bytes(rows);
     TORCH_CHECK(ring_id >= 0 && ring_id < 4 && rank >= 0 && rank < 16, "invalid multicast ring or rank");
     TORCH_CHECK(local && mc && !(local & 15) && !(mc & 15), "need aligned multicast and local mappings");

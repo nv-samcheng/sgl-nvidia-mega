@@ -82,6 +82,13 @@ def _build_ext(name: str, source_file: str, arch_override: Optional[str] = None)
     if os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_PARALLEL_TAIL_ALL_VARIANTS", "0") not in ("", "0") and "ar_mhc" in name:
         flags.append("-DARMHC_H106_ALL")
         name = name + "_h106all"
+    if (
+        agentx.TP16_C1
+        and source_file == "oneshot_ar_mhc_sm103.cu"
+        and os.environ.get("SGLANG_NVIDIA_MEGA_ARMHC_TP16_SLOT_POLL") == "1"
+    ):
+        flags.append("-DARMHC_TP16_SLOT_POLL=1")
+        name += "_tp16_slotpoll"
     return load_sm103_cpp_extension(
         name=name,
         build_subdir=name,

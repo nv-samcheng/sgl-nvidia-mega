@@ -39,6 +39,16 @@ constexpr int kRowVecs = kHidden / 8;     // 512 uint4s per row
 constexpr uint32_t kSentU16 = 0x8000u;    // -0.0bf16 sentinel
 constexpr uint32_t kSentU32 = 0x80008000u;
 constexpr uint32_t kPollTimerStride = 16;
+#ifdef ARMHC_TP16_SLOT_POLL
+
+#if GLM53_C1_TP == 16
+// _init_tp16 maps four slots, each with one eight-row lane per sender.
+// init_mnnvl16_ring checks the row capacity before the first launch.
+constexpr int kMc16Rows = 8;
+constexpr int64_t kMc16Lane = kMc16Rows * kRowVecs;
+constexpr int64_t kMc16Slot = 16 * kMc16Lane;
+#endif
+#endif
 
 // ============================================================================
 // PTX primitives
@@ -2172,14 +2182,29 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
 #elif GLM53_C1_TP == 16
         if constexpr (!kPresend) {
             const uint4 v = tp4_canon(pre_local);
+#ifdef ARMHC_TP16_SLOT_POLL
+            const int64_t slot_stride = kReceive ? kMc16Slot : p.slot_stride_u4;
+            const int64_t lane_stride = kReceive ? kMc16Lane : p.lane_stride_u4;
+            const int64_t off = static_cast<int64_t>(pre_step & 3u) * slot_stride + vec_off;
+#else
             const int64_t off = static_cast<int64_t>(pre_step & 3u) * p.slot_stride_u4 + vec_off;
+#endif
             if constexpr (kWorldSize == 8 || kWorldSize == 16) {
                 // Each sender multicasts its own lane.
+#ifdef ARMHC_TP16_SLOT_POLL
+                multimem_st_sys_u4(p.mc_buf + off + static_cast<int64_t>(p.rank) * lane_stride, v);
+#else
                 multimem_st_sys_u4(p.mc_buf + off + static_cast<int64_t>(p.rank) * p.lane_stride_u4, v);
+#endif
             } else {
                 st_sys_u4(p.peer_buf[0] + off, v);
+#ifdef ARMHC_TP16_SLOT_POLL
+                st_sys_u4(p.peer_buf[1] + off + lane_stride, v);
+                st_sys_u4(p.peer_buf[2] + off + 2 * lane_stride, v);
+#else
                 st_sys_u4(p.peer_buf[1] + off + p.lane_stride_u4, v);
                 st_sys_u4(p.peer_buf[2] + off + 2 * p.lane_stride_u4, v);
+#endif
             }
         }
         if constexpr (kReceive) {
@@ -2188,10 +2213,18 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             smem_hi[lane] = pre_local;
             asm volatile("barrier.cta.arrive 4, %0;" :: "n"(96) : "memory");
             const uint4 marker = make_uint4(kSentU32, kSentU32, kSentU32, kSentU32);
+#ifdef ARMHC_TP16_SLOT_POLL
+            const int64_t clear = static_cast<int64_t>((pre_step + 2u) & 3u) * kMc16Slot + vec_off;
+#else
             const int64_t clear = static_cast<int64_t>((pre_step + 2u) & 3u) * p.slot_stride_u4 + vec_off;
+#endif
             #pragma unroll
             for (int r = 0; r < 16; ++r)
+#ifdef ARMHC_TP16_SLOT_POLL
+                st_sys_u4(p.my_buf + clear + static_cast<int64_t>(r) * kMc16Lane, marker);
+#else
                 st_sys_u4(p.my_buf + clear + static_cast<int64_t>(r) * p.lane_stride_u4, marker);
+#endif
         }
     }
     if (kReceive && (warp == 6 || (kDualRx && warp == 7))) {
@@ -2201,20 +2234,55 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         const int first = kDualRx && warp == 7 ? 8 : 0;
         const int64_t vec = static_cast<int64_t>(t) * kRowVecs + cr * (kClSlice / 8) + lane;
         const uint32_t epoch = ld_acquire_gpu_u32(p.row_steps + t);
+#ifdef ARMHC_TP16_SLOT_POLL
+        const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * kMc16Slot + vec
+                         + static_cast<int64_t>(first) * kMc16Lane;
+#else
         const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * p.slot_stride_u4 + vec
                          + static_cast<int64_t>(first) * p.lane_stride_u4;
+#endif
         uint4 rq[count];
         const uint32_t todo = ((0xffffu & ~(1u << p.rank)) >> first) & ((1u << count) - 1u);
+#ifdef ARMHC_TP16_SLOT_POLL
+        // Issue all eight independent system loads together. The local snapshot
+        // is discarded below and excluded from todo, even for a local -0.
+#endif
         #pragma unroll
         for (int r = 0; r < count; ++r) {
+#ifdef ARMHC_TP16_SLOT_POLL
+            rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * kMc16Lane);
+#else
             if (r + first != p.rank) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * p.lane_stride_u4);
             else rq[r] = make_uint4(0u, 0u, 0u, 0u);
+#endif
         }
         asm volatile("barrier.cta.sync 4, %0;" :: "n"(96) : "memory");
         #pragma unroll
         for (int r = 0; r < count; ++r)
             if (r + first == p.rank) rq[r] = smem_hi[lane];
+#ifdef ARMHC_TP16_SLOT_POLL
+        // Test every BF16 half for the same -0 sentinel as ppoll2_wait.
+        // A completed sender is never reloaded. Only the readiness masks
+        // use packed integer operations, leaving rank-order FP32 math intact.
+        PollDeadline rx_dl;
+        uint32_t pending = todo;
+        for (;;) {
+            uint32_t missing = 0;
+            #pragma unroll
+            for (int r = 0; r < count; ++r) {
+                missing |= (tp4_missing(rq[r]) & kSentU32) ? (1u << r) : 0u;
+            }
+            pending &= missing;
+            if (!pending) break;
+            if (rx_dl.expired(p.deadline_ns)) __trap();
+            #pragma unroll
+            for (int r = 0; r < count; ++r) {
+                if ((pending >> r) & 1u) rq[r] = ld_sys_u4(base + static_cast<int64_t>(r) * kMc16Lane);
+            }
+        }
+#else
         ppoll2_wait<count>(rq, base, p.lane_stride_u4, todo, p.deadline_ns);
+#endif
         // Keep the absolute rank 0..15 FP32 recurrence. Warp 6 passes the
         // exact 8-float partial across barrier 5 after consuming ranks 0..7.
         float acc[8] = {};
