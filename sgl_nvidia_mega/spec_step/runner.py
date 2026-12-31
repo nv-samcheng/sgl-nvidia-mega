@@ -1222,8 +1222,10 @@ class EagleStepCudaGraphRunner:
         # Sample CPU-side dispatch counters only while building this graph.
         # The prepared input copy nodes replay without executing Python.
         h88_counts = None
-        if switches.enabled("SGLANG_OPT_SPEC_VERIFY_META_FOLD") or switches.enabled(
-            "SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY"
+        if (
+            switches.enabled("SGLANG_OPT_SPEC_VERIFY_META_FOLD")
+            or switches.enabled("SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY")
+            or switches.enabled("SGLANG_OPT_SPEC_DENSE_ROW_COPY")
         ):
             from sglang.srt.speculative import h88_glue
 
@@ -1289,9 +1291,13 @@ class EagleStepCudaGraphRunner:
         if h88_counts is not None:
             rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
             h88_info = f" h88_rank={rank}"
-            for field in ("folded_fields", "hidden_elements", "fallback"):
+            for field in ("folded_fields", "hidden_elements", "fallback", "dense_fields"):
                 count = h88_glue.stats.get(field, 0) - h88_counts.get(field, 0)
                 h88_info += f" {field}={count}"
+        # The control also records whether the step batch carries a Mamba
+        # checkpoint slot tensor. No node or callback is added to replay.
+        has_track = getattr(batch, "mamba_track_indices", None) is not None
+        h88_info += f" h88_has_track={int(has_track)}"
         logger.info(
             "Speculative step CUDA graph captured: batch size %d, %s, %s, "
             "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).%s",
