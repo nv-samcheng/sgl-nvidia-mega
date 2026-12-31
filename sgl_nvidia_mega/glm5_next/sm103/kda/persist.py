@@ -154,10 +154,17 @@ typedef unsigned short u16;
 #if GLM53_C1_TP == 16
 #define NINPUT ((NQKV + 15) / 16)
 #if NH == 4
-// Keep one projection per stream CTA, even on the short H4 shape.
-// Excess CTAs read a clamped row and never write projection packets.
-// All eight warps thus retire X through the same reduction barrier.
+#ifdef SKIP4
+#if !defined(PARALLEL_X) || !defined(HEAD_OUT) || !defined(SINGLE_TICKET) || !defined(DUAL_O_PRELOAD) || !defined(PARALLEL_EPI) || TT != 6
+#error "SKIP4 requires the full TP16 six-row schedule"
+#endif
+// Only 113 CTAs have input rows. The remaining CTAs load the output
+// tiles into slots 0 and 1 at parity 0 without issuing an X transfer.
+#define NTILE NINPUT
+#else
+// Excess CTAs read a clamped row and never publish projection packets.
 #define NTILE (NCTA - NCORE)
+#endif
 #else
 #define NTILE NINPUT
 #endif
@@ -278,7 +285,7 @@ static __device__ __forceinline__ u32 tagw(const float4 v, u32 z0) {
 }
 // Match the scalar PTAG stores, including q rows reused for output. A
 // vector PTX load can otherwise become separate component accesses.
-#if GLM53_C1_TP == 8
+#if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #if defined(VBG) && (!defined(HEAD_OUT) || !defined(PB) || !defined(GOFF) || !defined(FAST_POLL) || VBG != 1)
 #error "VBG requires the fused six-row gate and tagged projection schedule"
 #endif
@@ -1053,7 +1060,12 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     volatile int* tq = (volatile int*)(ps + 16 * 8);
     const int ntl = 0x7fffffff;
 #else
+#ifdef SKIP4
+    static_assert(NH == 4 && NINPUT <= NCTA - NCORE);
+    const int ntl = int(bid < NINPUT);
+#else
     const int ntl = (NTILE - bid + NS - 1) / NS;
+#endif
     const int my = ntl * NKC, tot = my + nto * NKO;
 #endif
 #ifndef PAR_INIT
@@ -1238,6 +1250,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
           CH[0] = bf2f(__ldcg(_c)); CH[1] = bf2f(__ldcg(_c + a.cs_t)); CH[2] = bf2f(__ldcg(_c + 2 * a.cs_t)); } } } while (0)
     if (warp == 9) {
 #ifdef PARALLEL_X
+#ifdef SKIP4
+      // read_out reuses xs. Without a projection there is no XLOAD
+      // wait or QKV reduction barrier to order those shared writes.
+      if (ntl == 0) return;
+#endif
       // The projection uses 4 x 1024 BF16 activation columns. Assign a lane
       // to each (token, K chunk) so X and the weight ring have independent
       // producers. Each xbar still tracks all tokens of one K chunk.
@@ -2250,7 +2267,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
     }
     TS(11);
 #if defined(PB) || defined(PACKED_AB)
-#if GLM53_C1_TP == 8
+#if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #ifdef VBG
     // Join the gate warps here. This covers S_AB and their V/beta writes.
     asm volatile("bar.sync 7, 320;" ::: "memory");
@@ -2268,7 +2285,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
 #pragma unroll
     for (int hh = 0; hh < HPC; ++hh) {
       const int ch = 2 * DD + (h0 + hh) * 128 + j;
-#if GLM53_C1_TP == 8
+#if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #ifdef VBG
       float vv[6], bt[6];
 #pragma unroll
@@ -2329,7 +2346,7 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
         if (half == 0) S_O(hh)[t * 128 + j] = ot;
       }
     }
-#if GLM53_C1_TP == 8
+#if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #if defined(GOFF) && !defined(VBG)
     asm volatile("bar.sync 7, 320;" ::: "memory");
 #else
@@ -2505,11 +2522,11 @@ extern "C" __global__ void __launch_bounds__(320, 1) kda_persist(const Args a) {
             if (t < TT) S_OG(hh)[t * 128 + ch] = sigm(bfr(cg[r]));
           }
         }
-#if GLM53_C1_TP == 8
+#if GLM53_C1_TP == 8 || (GLM53_C1_TP == 16 && NH == 4 && defined(VBG))
 #ifdef VBG
     // Warps 8 and 9 service both halves of V once, in parallel with the
     // state products. S_KR is dead until On publication and S_BETA is free.
-    static_assert(HPC == 1 && TT == 6 && WRS == 136 && PQ == 2 && NH == 8);
+    static_assert(HPC == 1 && TT == 6 && WRS == 136 && PQ == 2 && (NH == 8 || NH == 4));
     const float* vp = P + (u64)(2 * DD + h0 * 128 + tl) * PRW;
     const float* bp = P + (u64)(ROW_BETA + h0) * PRW;
     const float* vb[6] = {vp, vp + 4, vp + 64 * PRW, vp + 64 * PRW + 4, bp, bp + 4};
@@ -2614,6 +2631,21 @@ else:
     _TMA_ROW = ("FB=128", "GB=128")
 
 
+# Preserve BF16 operands, FP32 recurrence and both reduction trees. V and
+# beta are staged by gate warps without a cast. Only T=6 supports four heads.
+_TP16_COMPACT = ("SKIP4", "VBG=1", "SMALL_GRID")
+
+
+def _grid_size(sms: int, heads: int, flags: tuple) -> int:
+    """The JIT ticket divisor must match the actual launch grid."""
+    if "SMALL_GRID" not in flags:
+        return sms
+    if not (agentx.TP16_C1 and heads == 4 and sms >= 132 and "ONE_TICKET" in flags):
+        raise ValueError("compact KDA requires TP16 with four heads and 132 resident CTAs")
+    # 128 stream CTAs, two 16-row output tiles each, plus four recurrent CTAs.
+    return 132
+
+
 def default_defs(heads: int) -> tuple:
     """Measured best per TP (kbench10v11b/v14): TP4 LAMP 4 stages / 16 core CTAs; TP2 ASYNCEPI, 32 core CTAs, 5 stages.
     Plus the build options switched on by env: SGLANG_NVIDIA_MEGA_KDA_PERSIST_BATCHED_K_POLL=1 (PB),
@@ -2659,6 +2691,8 @@ def default_defs(heads: int) -> tuple:
                 staging = os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TMA_TP16")
                 if staging == "1":
                     defs += _TMA_GATE
+                    if os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_TP16_COMPACT") == "1":
+                        defs += _TP16_COMPACT
                 elif staging == "2":
                     defs += _TMA_ROW
     return defs
@@ -2704,8 +2738,12 @@ def kernel(device_index: int, heads: int, tokens: int, defs: tuple = ()):
     opts = (agentx.CUDA_FLAG, "-std=c++17", f"-DSTAGES={stages}", f"-DNH={heads}", f"-DTT={tokens}") + tuple(f"-D{d}" for d in flags)
     if "ONE_TICKET" in flags:
         sms = torch.cuda.get_device_properties(device_index).multi_processor_count
-        opts += (f"-DNCTA={sms}u",)
-        tag += f"_cta{sms}"
+        grid = _grid_size(sms, heads, flags)
+        opts += (f"-DNCTA={grid}u",)
+        if "SMALL_GRID" in flags:
+            # The full flag list is hashed by jit.compile_source.
+            tag = "_compact_vbg_skip4" + ("_mc16" if "MCAST16" in flags else "")
+        tag += f"_cta{grid}"
     cubin = jit.compile_source(SOURCE, f"h33_kda_persist_h{heads}_t{tokens}_s{stages}{tag}", f"sm_{major}{minor}a", opts)
     result = jit.load(cubin, "kda_persist", (THREADS, 1, 1), smem)
     if "ONE_TICKET" in flags:
@@ -2856,13 +2894,14 @@ class KdaPersistLayer:
         self.pair = "PAIR" in flags
         self.lon = "LON" in flags
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        self.grid = self.sms
+        self.grid = _grid_size(self.sms, H, flags)
         if self.pair:
             self.grid = pair_grid(dev.index if dev.index is not None else torch.cuda.current_device(), H, 6, self.defs)
         self.ns = self.grid - ncore_of(flags, H)
         if agentx.TP16_C1:
             if H == 4 and (not 128 <= self.ns <= 256 or
-                           not set(default_defs(4)) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
+                           # Allow the bitwise reference to retain its original full grid.
+                           not (set(default_defs(4)) - set(_TP16_COMPACT)) | {"ONE_TICKET", "O_TRANSPOSE_X4"} <= set(self.defs)
                            or os.environ.get("SGLANG_NVIDIA_MEGA_KDA_PERSIST_FUSED_TP16") != "1"):
                 raise ValueError("four-head KDA requires the opt-in fused M6 schedule and 128..256 stream CTAs")
         if agentx.TP8_C1:
