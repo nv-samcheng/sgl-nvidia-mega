@@ -1219,6 +1219,15 @@ class EagleStepCudaGraphRunner:
 
             prof = profile(activities=[ProfilerActivity.CPU], with_stack=True)
             prof.__enter__()
+        # Sample CPU-side dispatch counters only while building this graph.
+        # The prepared input copy nodes replay without executing Python.
+        h88_counts = None
+        if switches.enabled("SGLANG_OPT_SPEC_VERIFY_META_FOLD") or switches.enabled(
+            "SGLANG_OPT_SPEC_DRAFT_EXTEND_FUSED_ROW_COPY"
+        ):
+            from sglang.srt.speculative import h88_glue
+
+            h88_counts = h88_glue.stats.copy()
         try:
             step = self._capture(batch, step_tensors, self._output_layouts.get(key))
         except Exception as e:  # noqa: BLE001 (the key runs the regular step)
@@ -1276,9 +1285,16 @@ class EagleStepCudaGraphRunner:
         step.memory_bytes = -neg_memory
         self._steps[key] = step
         self._stats["captures"] += 1
+        h88_info = ""
+        if h88_counts is not None:
+            rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+            h88_info = f" h88_rank={rank}"
+            for field in ("folded_fields", "hidden_elements", "fallback"):
+                count = h88_glue.stats.get(field, 0) - h88_counts.get(field, 0)
+                h88_info += f" {field}={count}"
         logger.info(
             "Speculative step CUDA graph captured: batch size %d, %s, %s, "
-            "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).",
+            "%d static inputs, %d graph segment(s), %.1f ms, %.1f MB (%d keys).%s",
             batch.seq_lens.shape[0],
             "greedy" if batch.sampling_info.facts.all_greedy else "sampled",
             "constrained" if batch.has_grammar else "unconstrained",
@@ -1287,6 +1303,7 @@ class EagleStepCudaGraphRunner:
             (time.perf_counter() - start) * 1e3,
             step.memory_bytes / 2**20,
             len(self._steps),
+            h88_info,
         )
         logger.debug("Speculative step CUDA graph key: %s", key)
         return self._replay(step, batch, on_publish, grammar_barrier)
