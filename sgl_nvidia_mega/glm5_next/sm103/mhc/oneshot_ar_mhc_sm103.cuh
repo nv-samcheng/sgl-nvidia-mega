@@ -1798,6 +1798,24 @@ __device__ __forceinline__ void oneshot_cluster_spread_tail(
     cluster_wait_acquire();
 }
 
+#if GLM53_C1_TP == 8 && defined(ARMHC_TP8_SLOT_POLL)
+// The ring marker 0x8000 is the unique signed int16 minimum. Check the
+// even and odd halfwords independently. The packet payload is unchanged.
+__device__ __forceinline__ uint32_t armhc_min_pair(uint32_t a, uint32_t b) {
+    uint32_t r;
+    asm("min.s16x2 %0,%1,%2;" : "=r"(r) : "r"(a), "r"(b));
+    return r;
+}
+__device__ __forceinline__ uint32_t armhc_min_packet(uint4 p) {
+    return armhc_min_pair(armhc_min_pair(p.x, p.y), armhc_min_pair(p.z, p.w));
+}
+__device__ __forceinline__ bool armhc_packet_wait(uint32_t q) {
+    bool hi, lo;
+    __vibmin_s16x2(q, kSentU32, &hi, &lo);
+    return hi | lo;
+}
+#endif
+
 // H41 kTail: 0 = KERNEL 3 as before (cluster barrier #1, CTA 0 pulls partials + R_new over DSMEM);
 //            1 = PUSH (bit-identical): every CTA st.async-pushes its R_new slice (warp 0, as soon as it is
 //                computed) and its dot/sq partials into CTA 0's shared memory on one mbarrier; CTA 0 waits on
@@ -1967,10 +1985,14 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
     pdl_wait();
     ARMHC_TS(1);
     if constexpr (kEarlyTrigger) pdl_trigger();
-    // H106 ESTEP: CTA 0 warp 7 reads row t's step itself (no writer of row_steps[t] runs before its own store).
+    // The dual-receiver TP8 path obtains the same step in warp 7 below.
     uint32_t step_w7 = 0u;
     if constexpr (kEStep) {
+#if GLM53_C1_TP == 8 && defined(ARMHC_TP8_SLOT_POLL)
+        if (!kReceive && cr == 0 && tid == 224) step_w7 = ld_acquire_gpu_u32(p.row_steps + t);
+#else
         if (cr == 0 && tid == 224) step_w7 = ld_acquire_gpu_u32(p.row_steps + t);
+#endif
     }
     // Local partial and IPC ring are independent of cluster DSMEM.
     // Launch sends now. The reads of DSMEM still follow the cluster wait.
@@ -2151,6 +2173,10 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
         const int64_t vec = static_cast<int64_t>(t) * kRowVecs + cr * (kClSlice / 8) + lane;
         const uint32_t epoch = ld_acquire_gpu_u32(p.row_steps + t);
 #ifdef ARMHC_TP8_SLOT_POLL
+        // Thread 224 in CTA 0 participates in this acquire for both served
+        // kOpt values. It alone increments the counter after mbar0 completes.
+        static_assert(!kReceive || kDualRx);
+        step_w7 = epoch;
         const uint4* base = p.my_buf + static_cast<int64_t>(epoch & 3u) * kMc8Slot + vec
                          + static_cast<int64_t>(first) * kMc8Lane;
 #else
@@ -2182,7 +2208,7 @@ __global__ __launch_bounds__(kClThreads, kMinBlk) void oneshot_ar_mhc_cluster_ke
             uint32_t missing = 0;
             #pragma unroll
             for (int r = 0; r < count; ++r) {
-                missing |= (tp4_missing(rq[r]) & kSentU32) ? (1u << r) : 0u;
+                missing |= armhc_packet_wait(armhc_min_packet(rq[r])) ? (1u << r) : 0u;
             }
             pending &= missing;
             if (!pending) break;
