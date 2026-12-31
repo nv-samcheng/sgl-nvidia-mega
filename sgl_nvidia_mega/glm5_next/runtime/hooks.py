@@ -148,6 +148,10 @@ SGLANG_READS = {
         "is_hash",
     ),
     "srt/models/glm5_next.py": (
+        "Glm5NextForConditionalGeneration",
+        "end_layer",
+        "layers",
+        "lm_head",
         "Glm5NextDecoderLayer",
         "Glm5NextLinearAttention",
         "forward",
@@ -511,6 +515,86 @@ def _pf_join() -> None:
         ipf.join()
 
 
+# Terminal verification only. Keep a separate issuer so the ordinary
+# layer-prefetch join cannot serialize this hint before the all-reduce.
+_HEAD_PF_ENV = "SGLANG_NVIDIA_MEGA_VERIFY_HEAD_PL2_MIB"
+_HEAD_PF_MB = int(os.getenv(_HEAD_PF_ENV, "") or 0) if agentx.C1 else 0
+_HEAD_PF = ContextVar("glm53_terminal_head_prefetch", default=None)
+_HEAD_PLANS: dict[tuple, Any] = {}
+
+
+def prepare_verify_head(model):
+    if not _HEAD_PF_MB:
+        return
+    if _HEAD_PF_MB not in (16, 24, 32, 40, 48, 64):
+        raise ValueError(f"Unsupported {_HEAD_PF_ENV}={_HEAD_PF_MB}")
+    if os.getenv("SGLANG_NVIDIA_MEGA_L2_PREFETCH_TILED") != "1":
+        return
+    weight = getattr(getattr(model, "lm_head", None), "weight", None)
+    if (
+        not isinstance(weight, torch.Tensor)
+        or not weight.is_cuda
+        or weight.dtype != torch.bfloat16
+        or weight.requires_grad
+        or not weight.is_contiguous()
+        or tuple(weight.shape) != (154880 // agentx.C1_TP, 4096)
+        or weight.device.index != torch.cuda.current_device()
+    ):
+        return
+    key = (weight.device, weight.data_ptr(), tuple(weight.shape))
+    if key not in _HEAD_PLANS:
+        from sgl_nvidia_mega.common import l2_prefetch
+
+        ranges = l2_prefetch.head_ranges(
+            l2_prefetch.unique_spans([weight]), _HEAD_PF_MB << 20
+        )
+        plan = l2_prefetch.FastPlan(ranges, weight.device)
+        if (
+            plan.tiles is None
+            or plan.tiles[0] != _HEAD_PF_MB * 2
+            or plan.nbytes != (_HEAD_PF_MB << 20)
+        ):
+            return
+        pf = l2_prefetch.SideStreamPrefetcher(weight.device, issuer="pl2", fast_ctas=0)
+        _HEAD_PLANS[key] = (pf, plan)
+
+
+def _around_head_prefetch(original, self, input_ids, positions, forward_batch, *args, **kwargs):
+    # Only issue on the exact immutable BF16 shard prepared at model build.
+    weight = getattr(getattr(self, "lm_head", None), "weight", None)
+    if not forward_batch.forward_mode.is_target_verify() or not isinstance(weight, torch.Tensor):
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    entry = _HEAD_PLANS.get((weight.device, weight.data_ptr(), tuple(weight.shape)))
+    if entry is None or weight.dtype != torch.bfloat16 or not weight.is_contiguous():
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    last = self.model.layers[self.model.end_layer - 1]
+    if not last.ffn_boundary.plan.terminal:
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    pf, plan = entry
+    token = _HEAD_PF.set((last.mlp, pf, plan))
+    try:
+        return original(self, input_ids, positions, forward_batch, *args, **kwargs)
+    finally:
+        _HEAD_PF.reset(token)
+        pf.join()
+
+
+def _issue_head_prefetch(moe):
+    ctx = _HEAD_PF.get()
+    if ctx is None or ctx[0] is not moe:
+        return
+    _, pf, plan = ctx
+    pf.issue(plan)
+    if torch.cuda.is_current_stream_capturing() and "head_pl2_capture" not in _LOGGED_FIRST_USE:
+        _LOGGED_FIRST_USE.add("head_pl2_capture")
+        logger.info(
+            "VERIFY_HEAD_PL2_CAPTURE rank=%d rows=6 bytes=%d grid=%d",
+            torch.distributed.get_rank(),
+            plan.nbytes,
+            plan.tiles[0],
+        )
+
+
 # ---------------------------------------------------------------------------
 # H87: L2 prefetch of the next DSA layer's live pooled index-K pages (opt-in, bit-exact by construction)
 # ---------------------------------------------------------------------------
@@ -663,6 +747,7 @@ def reset_runtime_state() -> None:
     _LOGGED_HANDBACKS.clear()
     _MOE_FLASH_MODULES.clear()
     _MHC_LAYER_STATES.clear()
+    _HEAD_PLANS.clear()
     _KDA_ROUTERS.clear()
     _KDA_CLUSTER_INPUTS.clear()
     _KDA_CLUSTER_CONSUMED.clear()
@@ -948,6 +1033,8 @@ def _run_mega_moe_flash(
     final_hidden_states = rt.finalize_fp32_to_bf16(
         out_fp32, None if shared_tp1 else shared_output
     )
+    if _HEAD_PF_MB and m == 6 and has_shared_output and not shared_tp1:
+        _issue_head_prefetch(self)
     if self.reduce_results:
         final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
     if (
@@ -2598,6 +2685,11 @@ def install_target_hooks(slots: frozenset[str]) -> None:
             _around_moe_forward_normal,
         )
     if "oneshot_ar_mhc" in target_slots:
+        if _HEAD_PF_MB and "moe_flash" in target_slots:
+            _register_once(
+                "sglang.srt.models.glm5_next.Glm5NextForConditionalGeneration.forward",
+                _around_head_prefetch,
+            )
         _register_once(
             "sglang.srt.models.glm5_next.Glm5NextDecoderLayer.forward",
             _around_glm5_next_decoder_layer_forward,

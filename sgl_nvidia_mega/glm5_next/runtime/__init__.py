@@ -251,6 +251,8 @@ def _prepare_target_model(
             prepared["gemm_tgv"] = 1
             live_slots.add("gemm_tgv")
 
+    if {"oneshot_ar_mhc", "moe_flash"} <= live_slots:
+        hooks.prepare_verify_head(model)
     if live_slots:
         hooks.install_target_hooks(frozenset(live_slots))
         if _is_rank0():
