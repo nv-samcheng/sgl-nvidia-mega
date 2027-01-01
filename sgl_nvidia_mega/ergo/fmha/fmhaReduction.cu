@@ -82,7 +82,7 @@ __device__ __forceinline__ int64_t scaleByteOffset(int32_t group, int32_t headIn
 template <int32_t TileSizePerCtaQ, int32_t HeadDimPerCta, bool IsE4m3Bmm, typename DtypeO,
           typename DtypePartialO, bool Dsv4OutputEpilogue = false>
 __global__ void __launch_bounds__(NumThreadsPerCta, 2)
-    fmhaReductionKernel(KernelParams const params, bool isTokenSparse, bool groupsTokensHeadsQ,
+    fmhaReductionKernel(ErgoKernelParams const params, bool isTokenSparse, bool groupsTokensHeadsQ,
                         bool supportsVarSparseMlaTopKLens, int32_t numCtasForReduction,
                         int32_t numCtasForAllHeads, int32_t headDimV, int32_t numHeadDimCtasV) {
   // clang-format off
@@ -440,7 +440,7 @@ __global__ void __launch_bounds__(NumThreadsPerCta, 2)
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams const& params,
+void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, ErgoKernelParams const& params,
                       int32_t multiProcessorCount, bool enable_pdl, cudaStream_t stream) {
   // Skip the kernel if not using the separate reduction kernel.
   if (!isGmemReductionWithSeparateKernel(
@@ -511,7 +511,7 @@ void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams 
   config.numAttrs = 1;
 
   // Select the kernel function pointer.
-  void (*kernel)(KernelParams const, bool, bool, bool, int32_t, int32_t, int32_t, int32_t) =
+  void (*kernel)(ErgoKernelParams const, bool, bool, bool, int32_t, int32_t, int32_t, int32_t) =
       nullptr;
   if (dsv4OutputEpilogue) {
     FLASHINFER_CHECK(kernelMeta.mGroupsHeadsQ && !kernelMeta.mGroupsTokensHeadsQ &&

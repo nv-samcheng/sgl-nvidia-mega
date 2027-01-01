@@ -31,7 +31,7 @@
 
 #include "flashinfer/utils.cuh"
 #include "flashinfer/trtllm/common.h"
-#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
+#include <flashinfer/trtllm/fmha/kernelParams.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
@@ -40,7 +40,7 @@ using FastModDivInt32 = cuda::fast_mod_div<int32_t>;
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 using Dtype = Data_type;
 
-struct KernelParams {
+struct ErgoKernelParams {
   // TMA descriptor for Q.
   CUtensorMap tmaQ_;
   // TMA descriptor for K.
@@ -354,7 +354,7 @@ struct KernelParams {
 
   // Create the shape for K and V.
   template <class FmhaOptions>
-  static auto makeShapeKv(FmhaOptions const& options, KernelParams const& params) {
+  static auto makeShapeKv(FmhaOptions const& options, ErgoKernelParams const& params) {
     // The number of keys/vals. WARNING: The if/else-if are sorted by priority.
     int32_t numKeysVals{options.mMaxSeqLenKv};
     if (isPagedKv(options.mQkvLayout)) {
@@ -419,7 +419,7 @@ struct KernelParams {
   //   - Other dimensions (heads, batch/pages) can have arbitrary strides; the actual
   //     strides are read from the tensor and passed to the TMA descriptor.
   template <class FmhaOptions>
-  static auto makeTmaShapeStrideKv(FmhaOptions const& options, KernelParams const& params,
+  static auto makeTmaShapeStrideKv(FmhaOptions const& options, ErgoKernelParams const& params,
                                    Data_type dtypeKv, bool isK, bool storeTransformedKvInTmem,
                                    int reshapeFactor) {
     // The shape elements.
@@ -490,7 +490,7 @@ struct KernelParams {
   //   - cuTensorMapEncodeTiled requires all non-dim0 strides to be multiples of 16 bytes, so
   //     sfStrideHeads and sfStrideBatch must each be a multiple of 16.
   template <class FmhaOptions>
-  static auto makeTmaShapeStrideKvSf(FmhaOptions const& options, KernelParams const& params,
+  static auto makeTmaShapeStrideKvSf(FmhaOptions const& options, ErgoKernelParams const& params,
                                      bool isK, int reshapeFactor) {
     // The shape elements.
     auto [numKeys, numHeadsQPerKv, batchSize] = makeShapeKv(options, params);
@@ -669,13 +669,13 @@ struct KernelParams {
   // Setup the kernel parameters. totalNumCtas is the launched CTA count when it can exceed the SM
   // count (multi-wave KV split), else 0.
   template <class FmhaOptions_, class KernelMeta>
-  static KernelParams setKernelParams(FmhaOptions_ const& options, KernelMeta const& kernelMeta,
+  static ErgoKernelParams setKernelParams(FmhaOptions_ const& options, KernelMeta const& kernelMeta,
                                       int32_t maxNumCtasQ, int32_t maxNumCtasKv,
                                       int32_t totalNumCtas) {
     // Create the return struct.
-    KernelParams params;
+    ErgoKernelParams params;
     // Memset the kernel parameters to 0.
-    memset(&params, 0, sizeof(KernelParams));
+    memset(&params, 0, sizeof(ErgoKernelParams));
 
     // Get the device pointers for TMA descriptors.
     auto [qPtr, kPtr, vPtr] = getDevicePtrs(options, get_size_in_bits(kernelMeta.mDataTypeK));
@@ -948,3 +948,7 @@ struct KernelParams {
     return params;
   }
 };
+
+// The official kernel metadata includes KernelParams. Keep both layouts ABI-compatible.
+static_assert(sizeof(ErgoKernelParams) == sizeof(KernelParams));
+static_assert(alignof(ErgoKernelParams) == alignof(KernelParams));

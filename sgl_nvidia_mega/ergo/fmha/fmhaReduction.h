@@ -26,7 +26,7 @@ namespace kernels {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, KernelParams const& params,
+void runFmhaReduction(TllmGenFmhaKernelMetaInfo const& kernelMeta, ErgoKernelParams const& params,
                       int32_t multiProcessorCount, bool enable_pdl, cudaStream_t stream);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

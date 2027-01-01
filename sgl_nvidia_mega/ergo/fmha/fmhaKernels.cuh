@@ -469,7 +469,7 @@ class TllmGenFmhaKernel {
 
     // Prepare the kernel parameters.
     auto kernelParams =
-        KernelParams::setKernelParams(params, kernelMeta, ctaLaunchParams.mMaxNumCtasQ,
+        ErgoKernelParams::setKernelParams(params, kernelMeta, ctaLaunchParams.mMaxNumCtasQ,
                                       ctaLaunchParams.mMaxNumCtasKv, totalNumCtas);
 
     // Override SageAttention parameters.
@@ -536,7 +536,7 @@ class TllmGenFmhaKernel {
         // Rebuild kernelParams: setKernelParams uses kernelMeta (TMA descriptors, tile shapes)
         // which changed when switching from CgaSmemReduction to GmemReduction kernel.
         kernelParams =
-            KernelParams::setKernelParams(params, kernelMeta, ctaLaunchParams.mMaxNumCtasQ,
+            ErgoKernelParams::setKernelParams(params, kernelMeta, ctaLaunchParams.mMaxNumCtasQ,
                                           ctaLaunchParams.mMaxNumCtasKv, totalNumCtas);
         buildLaunchConfig(launch_config, launch_attribute, kernelMeta, ctaLaunchParams, params);
         setNonPortableClusterIfNeeded(func, ctaLaunchParams);
