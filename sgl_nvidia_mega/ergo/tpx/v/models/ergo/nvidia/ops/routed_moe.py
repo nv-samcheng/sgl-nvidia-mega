@@ -216,8 +216,9 @@ def load_early_i64(address: Int64, *, loc=None, ip=None) -> Int64:
 
 
 class PersistentRoutedMoE:
-    def __init__(self, width=4, mega_scale=True, tile=TILE):
+    def __init__(self, width=4, mega_scale=True, tile=TILE, late_claim=False):
         self.width, self.mega_scale = width, mega_scale
+        self.late_claim = late_claim
         self.cta_m, self.cta_n, self.cta_k = 128, tile, 256
         self.fc1_tiles = INTERMEDIATE // self.cta_m
         self.fc2_tiles = HIDDEN // self.cta_m
@@ -521,7 +522,7 @@ class PersistentRoutedMoE:
                 tma_atom_sfa1, mSFA1, sSFA, mk, thr_mma.partition_A
             )
             _, tAgSFA2 = partition(tma_atom_sfa2, mSFA2, sSFA, mk, thr_mma.partition_A)
-            self.weight_warp(
+            (self.weight_warp_late if cutlass.const_expr(self.late_claim) else self.weight_warp)(
                 first_job,
                 work_queue,
                 expert_ids,
@@ -747,6 +748,89 @@ class PersistentRoutedMoE:
             expert = next_expert
         # Each CTA claims once per job it runs and twice more. The last claim
         # of all resets the counter for the next launch.
+        last_claim = total_jobs + 2 * cute.arch.grid_dim()[0] - 1
+        if (lane == 0) & (claimed_job == last_claim):
+            cute.arch.store(job_counter.iterator, Int32(0))
+        cute.arch.mbarrier_wait(queue_empty + queue_write.index, queue_write.phase)
+        if lane == 0:
+            jobs[queue_write.index] = Int32(-1)
+            cute.arch.mbarrier_arrive(queue_full + queue_write.index)
+        # The shared sender can start setup. Its wait keeps the reduction
+        # behind the last FC2 stores.
+        cute.arch.griddepcontrol_launch_dependents()
+        for _ in cutlass.range(self.num_ab_stage, unroll=1):
+            cute.arch.mbarrier_wait(ab_empty_bar + state.index, state.phase)
+            state.advance()
+
+    @cute.jit
+    def weight_warp_late(
+        self,
+        first_job: Int32,
+        work_queue: tuple,
+        expert_ids: cute.Tensor,
+        fc1_jobs: Int32,
+        total_jobs: Int32,
+        job_counter: cute.Tensor,
+        ab_full_bar: cute.Pointer,
+        ab_empty_bar: cute.Pointer,
+        fc1_weights: tuple,
+        fc2_weights: tuple,
+        tAsA: cute.Tensor,
+        tAsSFA: cute.Tensor,
+    ):
+        jobs, queue_full, queue_empty = work_queue
+        lane = cute.arch.lane_idx()
+        destination = ab_full_bar, ab_empty_bar, tAsA, tAsSFA
+        state = make_pipeline_state(PipelineUserType.Producer, self.num_ab_stage)
+        queue_write = make_pipeline_state(PipelineUserType.Producer, WORK_STAGES)
+        # Claim the next job late in an FC1 job. Upstream reserves two jobs ahead, so the few CTAs
+        # that start while the shared expert still holds most SMs hoard FC1 jobs and FC2 waits on them.
+        # FC2 jobs are short and keep the two-deep lookahead. Only the assignment of jobs to CTAs changes.
+        job = cute.arch.shuffle_sync(first_job, 0)
+        expert = expert_ids[self.routing_tile(job, fc1_jobs, total_jobs)]
+        claimed_job = Int32(first_job)
+        held = Int32(0)
+        next_job = Int32(0)
+        next_expert = Int32(0)
+        while job < total_jobs:
+            cute.arch.mbarrier_wait(queue_empty + queue_write.index, queue_write.phase)
+            if lane == 0:
+                jobs[queue_write.index] = job
+                cute.arch.mbarrier_arrive(queue_full + queue_write.index)
+            queue_write.advance()
+            if job < fc1_jobs:
+                m_tile = job % self.fc1_tiles
+                for k_tile in cutlass.range(self.fc1_k_tiles, unroll=1):
+                    if k_tile == 26:
+                        if lane == 0:
+                            claimed_job = cute.arch.atomic_add(job_counter.iterator, Int32(1))
+                    self.load_weights(
+                        fc1_weights, (None, m_tile, k_tile, expert), state, destination
+                    )
+                    state.advance()
+                next_job = cute.arch.shuffle_sync(claimed_job, 0)
+                next_expert = Int32(expert_ids[self.routing_tile(next_job, fc1_jobs, total_jobs)])
+            else:
+                if held == 0:
+                    if lane == 0:
+                        claimed_job = cute.arch.atomic_add(job_counter.iterator, Int32(1))
+                    held = Int32(1)
+                next_job = cute.arch.shuffle_sync(claimed_job, 0)
+                if lane == 0:
+                    claimed_job = cute.arch.atomic_add(job_counter.iterator, Int32(1))
+                next_expert = Int32(expert_ids[self.routing_tile(next_job, fc1_jobs, total_jobs)])
+                m_tile = (job - fc1_jobs) % self.fc2_tiles
+                for k_tile in cutlass.range_constexpr(self.fc2_k_tiles):
+                    self.load_weights(
+                        fc2_weights, (None, m_tile, k_tile, expert), state, destination
+                    )
+                    state.advance()
+            job = next_job
+            expert = next_expert
+        # Same claim count as upstream: one per job run and two more per CTA.
+        if held == 0:
+            if lane == 0:
+                claimed_job = cute.arch.atomic_add(job_counter.iterator, Int32(1))
         last_claim = total_jobs + 2 * cute.arch.grid_dim()[0] - 1
         if (lane == 0) & (claimed_job == last_claim):
             cute.arch.store(job_counter.iterator, Int32(0))
@@ -1292,12 +1376,16 @@ def supports_persistent_moe(config: FusedMoEConfig) -> bool:
     )
 
 
-def compiled_moe(tile=TILE):
-    return _compiled_moe(WIDTH, MEGA_SCALE, tile)
+# Steps of at most LATE_CLAIM_ROWS rows claim FC1 jobs late (see weight_warp_late).
+LATE_CLAIM_ROWS = 0
+
+
+def compiled_moe(tile=TILE, late_claim=False):
+    return _compiled_moe(WIDTH, MEGA_SCALE, tile, late_claim)
 
 
 @cache
-def _compiled_moe(width, mega_scale, tile=TILE):
+def _compiled_moe(width, mega_scale, tile=TILE, late_claim=False):
     """One specialization for all token counts and grid sizes."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Compile the routed experts before CUDA graph capture")
@@ -1313,7 +1401,7 @@ def _compiled_moe(width, mega_scale, tile=TILE):
     ]
 
     return cute.compile(
-        PersistentRoutedMoE(width, mega_scale, tile),
+        PersistentRoutedMoE(width, mega_scale, tile, late_claim),
         matrix(Uint8, EXPERTS * INTERMEDIATE, HIDDEN // 2, 32),
         matrix(Uint8, EXPERTS * INTERMEDIATE, HIDDEN // 32),
         matrix(Uint8, EXPERTS * HIDDEN, INTERMEDIATE // 2, 32),
@@ -1376,7 +1464,7 @@ def routed_moe(
     assert job_counter.numel() == 1 and tile_counters.numel() >= max_tiles
     assert destinations.numel() >= padded_rows
     if num_tokens:
-        compiled_moe(tile)(
+        compiled_moe(tile, num_tokens <= LATE_CLAIM_ROWS)(
             w1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
             s1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
             w2.view(torch.uint8).view(EXPERTS * HIDDEN, -1),

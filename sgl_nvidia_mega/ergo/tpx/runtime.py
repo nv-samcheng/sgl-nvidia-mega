@@ -12,6 +12,7 @@ ergo_moe_out_norm_residual_norm.
 """
 
 import logging
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -36,6 +37,21 @@ _PERM2TOK = _EXP2PERM + MAX_ROWS * K
 # Steps of at least WIDE_ROWS rows use 32-row tiles (0 keeps 8-row tiles everywhere).
 WIDE_TILE = 32
 WIDE_ROWS = 64
+# SGLANG_OPT_ERGO_TP_EXPERTS_SCHED: per row count, the expert kernel claims FC1 jobs late (so starting beside
+# the shared expert does not stall FC2), the second fused front routes, and the shared expert may be issued first.
+# Entries: (max rows, late claim, front ("v1" or fast_front2 settings), shared expert first, expert CTAs or 0).
+SCHED = False
+SCHED_STOCK = (  # beside the stock shared-expert GEMMs
+    (8, True, {"g": 1}, False, 0),
+    (16, True, {"g": 0}, False, 0),
+    (32, True, {"g": 1}, False, 0),
+    (64, True, {"g": 0}, False, 0),
+)
+SCHED_NARROW = (  # beside the attention chain's few-CTA shared-expert GEMMs
+    (8, True, {"g": 1}, False, 0),
+    (16, True, "v1", False, 0),
+    (64, True, "v1", True, 152),
+)
 _PERM_ROWS = 10240  # >= (256 + (256 * 8 - 256) / 32) * 32
 _META_SIZE = _PERM2TOK + _PERM_ROWS + 4
 
@@ -89,6 +105,31 @@ def auto_front(rows):
     return "base" if rows <= 8 else "fast" if rows <= 16 else "fused"
 
 
+def _narrow_shared(rows):
+    """Whether this call's shared expert runs on the attention chain's few-CTA GEMMs."""
+    ac = sys.modules.get("sglang.srt.layers.attention.ergo_attn_chain")
+    return ac is not None and getattr(ac, "_beside", False) and ac.SH_MIN <= rows <= ac.SH_MAX
+
+
+def schedule(rows):
+    """(late claim, fast_front2 config or None, shared expert first, CTAs) for `rows`, or None."""
+    if not SCHED:
+        return None
+    narrow = _narrow_shared(rows)
+    key = (rows, narrow)
+    if key not in _sched_cache:
+        hit = None
+        for limit, late, front, first, ctas in SCHED_NARROW if narrow else SCHED_STOCK:
+            if rows <= limit:
+                hit = (late, None if front == "v1" else front, first, ctas)
+                break
+        _sched_cache[key] = hit
+    return _sched_cache[key]
+
+
+_sched_cache = {}
+
+
 def default_ctas(rows, overlap):
     # Measured in the server: leave SMs for the shared expert where the fused front ends early.
     return 140 if overlap and 32 < rows <= 64 else 152
@@ -110,6 +151,10 @@ class Runtime:
             raise ValueError("TP experts need FP32 FC2 partials and MegaMoE scales")
         rm.compiled_moe()
         rm.compiled_moe(WIDE_TILE)
+        self.fast2 = None
+        if SCHED:
+            rm.compiled_moe(TILE, True)
+            rm.compiled_moe(WIDE_TILE, True)
         self.fb = bd.FusedBoundary(group, tp=TP, rank=rank, capacity=capacity, parts=2, device=device, tp_experts=True)
         self.slots = self.fb.route_slots
         self.stage = self.fb.mailboxes[0].stage_state
@@ -132,6 +177,11 @@ class Runtime:
 
         self.fast = FastFront(self.device)
         self.front_mode = mode
+        if SCHED:
+            from .fast_front2 import FastFront2
+
+            self.fast2 = FastFront2(self.device)
+            logger.info("Ergo TP experts schedule enabled")
 
     def views(self, m):
         tile = WIDE_TILE if WIDE_ROWS and m >= WIDE_ROWS else TILE
@@ -171,14 +221,27 @@ class Layer:
         rt, m = self.rt, x.shape[0]
         slot, counters, ids, wts, perm, q, sf = rt.views(m)
         overlap = mode != "serial"
-        rt.rm.CTAS = ctas or default_ctas(m, overlap)
+        plan = schedule(m) if overlap and rt.fast2 is not None and rt.front_mode in ("auto", "fused") else None
+        late, front2, first, grid = plan or (False, None, False, 0)
+        rt.rm.CTAS = ctas or grid or default_ctas(m, overlap)
+        rt.rm.LATE_CLAIM_ROWS = m if late else 0
+        sh = None
         if overlap:
             rt.forked.record()
+            if first:
+                # Capture order decides which branch claims SMs first.
+                with torch.cuda.stream(rt.side):
+                    rt.forked.wait()
+                    sh = shared(x).contiguous()
         bufs = (q, sf, ids, wts, rt.meta, rt.slots, rt.dest, rt.ticket, self.scale)
         gate = getattr(router, "gate", None)
         fm = auto_front(m) if rt.front_mode == "auto" else rt.front_mode
-        if fm in ("fused", "fusedlate") and gate is not None and m <= 64:
-            rt.fast.early = fm == "fused" and m > 8
+        if front2 is not None and gate is not None:
+            from .fast_front2 import cfg
+
+            rt.fast2.fused(x, gate, bias, num_non_padded, *bufs, cfg(**front2, wide=int(slot.tile_n != TILE)))
+        elif (fm in ("fused", "fusedlate") or plan) and gate is not None and m <= 64:
+            rt.fast.early = fm != "fusedlate" and m > 8
             (rt.fast.fused if slot.tile_n == TILE else rt.fast.fused_wide)(x, gate, bias, num_non_padded, *bufs)
         else:
             front = rt.front if fm == "base" else rt.fast
@@ -187,8 +250,9 @@ class Layer:
             rt.routed.record()
             rt.rm.routed_moe(q, sf, *self.w, slot, self.job, counters, rt.dest, rt.stage, rt.stride)
             with torch.cuda.stream(rt.side):
-                rt.forked.wait()
-                sh = shared(x).contiguous()
+                if sh is None:
+                    rt.forked.wait()
+                    sh = shared(x).contiguous()
                 rt.routed.wait()
                 rt.fb.tp_send(None, perm, ids, sh)
                 rt.done.record()
@@ -212,8 +276,12 @@ class Layer:
         i.copy_(ids)
         w.copy_(weights)
         rt.rm.CTAS = default_ctas(m, False)
-        front = rt.fast or rt.front
-        (front.run if slot.tile_n == TILE else front.run_wide)(x, None, self.norms[0][:E], None, q, sf, i, w, rt.meta, rt.slots, rt.dest, rt.ticket, self.scale)
+        rt.rm.LATE_CLAIM_ROWS = m if rt.fast2 is not None and m <= 64 else 0
+        if rt.fast2 is not None:
+            rt.fast2.run(x, None, self.norms[0][:E], None, q, sf, i, w, rt.meta, rt.slots, rt.dest, rt.ticket, self.scale, int(slot.tile_n != TILE))
+        else:
+            front = rt.fast or rt.front
+            (front.run if slot.tile_n == TILE else front.run_wide)(x, None, self.norms[0][:E], None, q, sf, i, w, rt.meta, rt.slots, rt.dest, rt.ticket, self.scale)
         rt.rm.routed_moe(q, sf, *self.w, slot, self.job, counters, rt.dest, rt.stage, rt.stride)
         zero = torch.zeros_like(x)
         return self.bound.parts(perm, i, w, torch.empty_like(x), torch.empty_like(x), shared=zero)[1]
