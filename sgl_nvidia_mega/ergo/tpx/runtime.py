@@ -284,6 +284,8 @@ class Layer:
 
     def routed(self, x, ids, weights):
         """Replicated BF16 routed output for given routes (startup check)."""
+        if self.w[2] is None:
+            return self.routed_sparse(x, ids, weights)[1]
         rt, m = self.rt, x.shape[0]
         slot, counters, i, w, perm, q, sf = rt.views(m)
         i.copy_(ids)

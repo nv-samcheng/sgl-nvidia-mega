@@ -23,15 +23,18 @@ logger = logging.getLogger("sglang.ergo_sparse_w2")
 E, K, H, TP = 256, 8, 8192, 8
 MAX_ROWS = 128
 
-# Read at every forward so capture-time overrides can switch them.
-ACTIVE = os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_STANDBY", "0") != "1"
+ACTIVE = True
 # "a-b:rows[-max],..." : layers a..b use the sparse path for `rows`..`max` rows (0 = never).
 # Fitted on a 63-layer standalone sweep, shifted per layer group by the gap to an in-server v1 crossover.
 DEFAULT_PLAN = "1-8:16,9-14:24,15-22:32,43-63:32"  # 39 layers, 21 GiB per rank
 PLANS = {"1": DEFAULT_PLAN, "auto": DEFAULT_PLAN, "early": "1-8:16,9-14:24",  # 13 layers, 7 GiB
-         "full": DEFAULT_PLAN + ",23-42:48"}  # 59 layers, 31 GiB
-LOAD = os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_LOAD", "")  # layers to build; default = those in the plan
+         "lean": "1-14:16,15-18:32,53-63:32",  # 25 layers, 13 GiB
+         "full": DEFAULT_PLAN + ",23-42:48-96"}  # 59 layers, 30 GiB
+LOAD = ""
 PLAN = os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2", "")
+# Layers of the plan that keep only the sparse W2 copy and use it at every row count ("all" = the whole plan).
+# Saves 0.53 GiB per layer and costs a little below the plan's lower row bound.
+REPLACE = os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_REPLACE", "")
 LIMIT = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_MAX_ROWS", str(MAX_ROWS)))
 CTAS = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_CTAS", "152"))     # FC1 grid, 0 = runtime default
 GRID = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_GRID", "152"))     # W2 grid
@@ -41,7 +44,7 @@ COMB = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_COMB", "0"))      # 1 = two
 V2 = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_V2", "1"))
 # 1 = FC1 encodes live channels itself (frag.py) instead of the separate front kernel.
 FRAG = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_FRAG", "1"))
-FRAG_LOAD = FRAG or os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_FRAG_LOAD", "0") == "1"
+FRAG_LOAD = FRAG
 FCLR = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_FCLR", "1"))  # where frag mailboxes are re-armed
 MONITOR = int(os.environ.get("SGLANG_OPT_ERGO_SPARSE_W2_MONITOR", "0"))  # seconds between reports, 0 = off
 
@@ -73,6 +76,16 @@ def enabled():
 
 def wanted(layer):
     return layer in parse(LOAD or PLAN)
+
+
+def replaces(layer, max_rows):
+    """Whether `layer` drops its dense W2 copy."""
+    if REPLACE in ("", "0"):
+        return False
+    if max_rows > min(LIMIT, MAX_ROWS):
+        raise ValueError(f"SGLANG_OPT_ERGO_SPARSE_W2_REPLACE needs SGLANG_OPT_ERGO_TP_EXPERTS_MAX_ROWS <= {min(LIMIT, MAX_ROWS)}")
+    sel = parse(PLAN if REPLACE == "all" else REPLACE)
+    return layer in sel and layer in parse(PLAN)
 
 
 def span(layer):
@@ -160,6 +173,8 @@ class Chain:
         threading.Thread(target=loop, daemon=True).start()
 
     def covers(self, layer, m):
+        if layer.sp is not None and layer.sp.only:
+            return True
         if not ACTIVE or layer.sp is None or m > self.rows:
             return False
         lo, hi = span(layer.sp.lid)
@@ -182,6 +197,7 @@ class SparseLayer:
                            layer.gain.data_ptr(), layer.norms[4].data_ptr(), float(eps), float(eps), 0, 0)
         self.caref = ctypes.byref(self.ca)
         w1, s1, w2, s2 = layer.w
+        self.only = w2 is None  # no dense W2 copy left: always sparse
         # The FC1-only kernel never reads W2.
         self.fc1w = (w1, s1, w2 if w2 is not None else w1, s2 if s2 is not None else s1)
         if ch.frag is not None:
