@@ -15,7 +15,7 @@
 the attention boundary's dual norm.
 
 The shared-only publisher multicasts this rank's o_proj partial ([b, 8192]
-BF16, -0.0 stored as +0.0) into slot `rank` of every rank's Lamport mailbox;
+BF16, 0xFFFF stored as 0xFFFE) into slot `rank` of every rank's Lamport mailbox;
 with `published` the partial's producer does that instead (TP8: the o_proj
 GEMM's zero-copy epilogue). The PDL-chained consumer (the dual norm's grid)
 waits for every rank's fragment, sums the ranks in rank order, re-arms the
@@ -76,7 +76,7 @@ from ..common.primitives import (
     add_ftz_f32,
     bf16x8_to_packed_u32x4,
     current_cu_stream,
-    fragment_has_negative_zero,
+    fragment_has_bf16_sentinel,
     load_bf16x8_as_f32,
     load_f32x8,
     load_global_u32x4,
@@ -185,7 +185,7 @@ def fused_mailbox(
 class _AllReduceDualNormKernel:
     """Grid (m, CLUSTER_N), cluster (1, CLUSTER_N, 1), THREADS threads.
 
-    Polls the `tp` slots of its 8 columns until none holds -0.0, advances the
+    Polls the `tp` slots of its 8 columns until none holds 0xFFFF, advances the
     stage (token 0, fragment 0), sums the slots in rank order (`sum_order`),
     re-arms them, then runs the dual norm. Dependents are
     released after the last store, as the stock dual norm does.
@@ -319,7 +319,7 @@ class _AllReduceDualNormKernel:
                     assumed_align=16,
                 )
                 packed = load_global_u32x4(ptr, volatile=True)
-                dirty = dirty | fragment_has_negative_zero(packed)
+                dirty = dirty | fragment_has_bf16_sentinel(packed)
                 for w in cutlass.range_constexpr(4):
                     lane_packed[r, w] = packed[w]
             if dirty:

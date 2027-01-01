@@ -100,7 +100,7 @@ from sgl_nvidia_mega.ergo.tpx.v.models.muse_spark.nvidia.specialized_decode.cute
     NEXT_STAGE,
     bf16x8_to_packed_u32x4,
     current_cu_stream,
-    fragment_has_negative_zero,
+    fragment_has_bf16_sentinel,
     load_bf16x8_as_f32,
     load_f32x8,
     load_global_u32x4,
@@ -108,7 +108,7 @@ from sgl_nvidia_mega.ergo.tpx.v.models.muse_spark.nvidia.specialized_decode.cute
     make_fake_dynamic_compact_tensor,
     map_shared_to_peer,
     packed_u32x4_to_bf16x8,
-    sanitize_negative_zero_u32x4,
+    escape_bf16_sentinel_u32x4,
     stmc_bf16x8,
     store_f32x8,
     store_global_u32,
@@ -477,7 +477,7 @@ class _ErgoBoundaryKernel:
             dirty = fragment >= Int32(0)
             while dirty:
                 got = load_global_u32x4(owned, volatile=True)
-                dirty = fragment_has_negative_zero(got)
+                dirty = fragment_has_bf16_sentinel(got)
                 for w in cutlass.range_constexpr(4):
                     packed[w] = got[w]
                 if dirty:
@@ -496,7 +496,7 @@ class _ErgoBoundaryKernel:
                         src = self.slot(stages[p], r, inbox[p], column)
                         ptr = mailboxes[p].iterator + src
                         got = load_global_u32x4(ptr, volatile=True)
-                        dirty = dirty | fragment_has_negative_zero(got)
+                        dirty = dirty | fragment_has_bf16_sentinel(got)
                         for w in cutlass.range_constexpr(4):
                             packed[p, r, w] = got[w]
                 if dirty:
@@ -550,9 +550,9 @@ class _ErgoBoundaryKernel:
             if const_expr(aux is not None):
                 snapshot = residual.to(BFloat16).bitcast(Uint32)
                 stmc_bf16x8(
-                    multicast + (dst - H) * 2, sanitize_negative_zero_u32x4(snapshot)
+                    multicast + (dst - H) * 2, escape_bf16_sentinel_u32x4(snapshot)
                 )
-            stmc_bf16x8(multicast + dst * 2, sanitize_negative_zero_u32x4(result))
+            stmc_bf16x8(multicast + dst * 2, escape_bf16_sentinel_u32x4(result))
 
     @cute.jit
     def gather(
@@ -740,7 +740,7 @@ class _ErgoBoundaryKernel:
                 y = (y * scales[k, None].load()).to(BFloat16).to(Float32)
                 acc.store(acc.load() + y * route_weights[k])
         stage = load_volatile_u32(stage_state.iterator + NEXT_STAGE)
-        result = sanitize_negative_zero_u32x4(acc.load().to(BFloat16).bitcast(Uint32))
+        result = escape_bf16_sentinel_u32x4(acc.load().to(BFloat16).bitcast(Uint32))
         if const_expr(scatter is not None):
             assert scatter is not None
             shared, peers = scatter
@@ -752,7 +752,7 @@ class _ErgoBoundaryKernel:
             dst = peer + self.slot(stage, self.rank, row, column) * 2
             mine = load_global_u32x4(shared.iterator + Int64(token) * H + column)
             store_global_u32x4(dst, result)
-            store_global_u32x4(dst + 2 * H, sanitize_negative_zero_u32x4(mine))
+            store_global_u32x4(dst + 2 * H, escape_bf16_sentinel_u32x4(mine))
         else:
             element = self.slot(stage, self.rank, token, column)
             stmc_bf16x8(multicast + element * 2, result)
@@ -883,7 +883,7 @@ class _ErgoBoundaryKernel:
         dst = peer + 2 * slot
         if const_expr(routes is None):
             mine = load_global_u32x4(shared_ptr)
-            store_global_u32x4(dst + 2 * TOP_K * RW + 2 * column, sanitize_negative_zero_u32x4(mine))
+            store_global_u32x4(dst + 2 * TOP_K * RW + 2 * column, escape_bf16_sentinel_u32x4(mine))
             if missing != 0:
                 for k in cutlass.range_constexpr(TOP_K):
                     if (missing & Int32(1 << k)) != 0:
@@ -892,7 +892,7 @@ class _ErgoBoundaryKernel:
         else:
             # Diagnostic path: BF16 rows widened to FP32.
             if part == TOP_K:
-                store_global_u32x4(dst + 2 * column, sanitize_negative_zero_u32x4(load_global_u32x4(shared_ptr)))
+                store_global_u32x4(dst + 2 * column, escape_bf16_sentinel_u32x4(load_global_u32x4(shared_ptr)))
             else:
                 wide = packed_u32x4_to_bf16x8(load_global_u32x4(routed_ptr, valid)).to(Float32).bitcast(Uint32)
                 w8 = cute.make_rmem_tensor(cute.make_layout((8,)), Uint32)
@@ -1060,16 +1060,16 @@ class _ErgoBoundaryKernel:
                         snapshot = bf16x8_to_packed_u32x4(updated.to(BFloat16))
                         stmc_bf16x8(
                             multicast + (element - H) * 2,
-                            sanitize_negative_zero_u32x4(snapshot),
+                            escape_bf16_sentinel_u32x4(snapshot),
                         )
                 else:
                     element = self.slot(stage, tp_rank, token, column)
                     packed = result
                     if const_expr(self.raw):
                         other = self.slot(stage, (tp_rank + 1) % tp, token, column)
-                        stmc_bf16x8(multicast + other * 2, sanitize_negative_zero_u32x4(result2))
+                        stmc_bf16x8(multicast + other * 2, escape_bf16_sentinel_u32x4(result2))
                 stmc_bf16x8(
-                    multicast + element * 2, sanitize_negative_zero_u32x4(packed)
+                    multicast + element * 2, escape_bf16_sentinel_u32x4(packed)
                 )
             if const_expr(sharded is not None):
                 # All groups stay resident until peer norm reads finish.
@@ -1555,12 +1555,12 @@ def _parts(self, permuted, ids, weights, shared_out, routed_out, rows=None, shar
     t0 = time.monotonic()
     while True:
         a, b = view[own, tok], view[(own + 1) % tp, tok]
-        if not bool(((a == -32768) | (b == -32768)).any()):
+        if not bool(((a == -1) | (b == -1)).any()):
             break
         if time.monotonic() - t0 > 60:
             raise RuntimeError("parts: timeout")
     routed_out.copy_(a.view(torch.bfloat16)); shared_out.copy_(b.view(torch.bfloat16))
-    view[own, tok] = -32768; view[(own + 1) % tp, tok] = -32768
+    view[own, tok] = -1; view[(own + 1) % tp, tok] = -1
     box.stage_state[NEXT_STAGE] = (st + 1) % LAMPORT_GENERATIONS
     torch.cuda.synchronize()
     return shared_out, routed_out

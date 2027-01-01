@@ -4,7 +4,7 @@
 #include <cuda_bf16.h>
 
 namespace k1 {
-constexpr u32 SENT32 = 0xFFFFFFFFu, SENT16 = 0x80008000u;
+constexpr u32 SENT32 = 0xFFFFFFFFu, SENT16 = 0xFFFFFFFFu;
 
 struct Ctx {
   u8* xbox; long long xstride;  // [3][xstride] gathered intermediate, [slot][8][KC] bytes
@@ -38,10 +38,10 @@ __global__ void __launch_bounds__(FNT) front_loop_k(const __grid_constant__ Ctx 
 DEV float lo(u32 w) { return __uint_as_float(w << 16); }
 DEV float hi(u32 w) { return __uint_as_float(w & 0xFFFF0000u); }
 DEV u32 pk(float a, float b) { u32 r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(b), "f"(a)); return r; }
-DEV bool d16(u32 w) { return (w & 0xFFFF) == 0x8000 || (w >> 16) == 0x8000; }
+DEV bool d16(u32 w) { return (w & 0xFFFF) == 0xFFFF || (w >> 16) == 0xFFFF; }
 DEV bool d16(uint4 v) { return d16(v.x) | d16(v.y) | d16(v.z) | d16(v.w); }
 DEV bool d32(uint4 v) { return (v.x == SENT32) | (v.y == SENT32) | (v.z == SENT32) | (v.w == SENT32); }
-DEV u32 s16(u32 w) { if ((w & 0xFFFF) == 0x8000) w &= 0xFFFF0000u; if ((w >> 16) == 0x8000) w &= 0xFFFFu; return w; }
+DEV u32 s16(u32 w) { if ((w & 0xFFFF) == 0xFFFF) w ^= 1u; if ((w >> 16) == 0xFFFF) w ^= 0x10000u; return w; }
 DEV uint4 s16(uint4 v) { return make_uint4(s16(v.x), s16(v.y), s16(v.z), s16(v.w)); }
 DEV uint4 fill4(u32 s) { return make_uint4(s, s, s, s); }
 DEV float div_full(float a, float b) { float y; asm("div.full.f32 %0, %1, %2;" : "=f"(y) : "f"(a), "f"(b)); return y; }

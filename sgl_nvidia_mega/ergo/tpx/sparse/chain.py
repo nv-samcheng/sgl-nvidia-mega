@@ -112,7 +112,7 @@ class Chain:
 
         xs = self.nslots * 8 * KN.KC
         xt, xh = sym(3 * xs, -1)
-        _, sh = sym(3 * TP * self.cap * KN.NC * 2, -0x7FFF8000)
+        _, sh = sym(3 * TP * self.cap * KN.NC * 2, -1)
         qt, qh = sym(3 * self.cap * TP * 48, -1)
         if not (xh.multicast_ptr and qh.multicast_ptr and box.multicast):
             raise RuntimeError("sparse W2 needs NVLink multicast memory")
@@ -220,13 +220,13 @@ class SparseLayer:
         t0 = time.monotonic()
         while True:
             a, b = view[own, tok], view[(own + 1) % TP, tok]
-            if not bool(((a == -32768) | (b == -32768)).any()):
+            if not bool(((a == -1) | (b == -1)).any()):
                 break
             if time.monotonic() - t0 > 60:
                 raise RuntimeError("sparse W2 parts: timeout")
         r, sh = a.view(torch.bfloat16).clone(), b.view(torch.bfloat16).clone()
-        view[own, tok] = -32768
-        view[(own + 1) % TP, tok] = -32768
+        view[own, tok] = -1
+        view[(own + 1) % TP, tok] = -1
         st[0] = (s + 1) % 3
         torch.cuda.synchronize()
         return sh, r

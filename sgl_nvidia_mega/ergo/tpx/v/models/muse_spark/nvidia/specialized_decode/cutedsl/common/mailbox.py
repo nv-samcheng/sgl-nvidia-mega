@@ -14,8 +14,8 @@
 A mailbox is `[LAMPORT_GENERATIONS, tp, capacity, width]` BF16 on every rank
 of a TP group, mapped for NVLink multicast. A publisher multicasts its
 `[m, width]` rows into slot `[stage, rank]` of every rank's copy; readers
-poll their own copy in 16-byte fragments until no fragment holds BF16 negative
-zero (the sentinel; publishers store -0.0 as +0.0), then re-arm what they read.
+poll their own copy in 16-byte fragments until no lane holds the BF16 empty
+marker 0xFFFF (a quiet NaN), then re-arm what they read.
 A publisher can also store rows into one rank's copy alone through `peers`
 (the TP tail's route rows); `poll_at` reads slots at any fixed offsets.
 
@@ -38,21 +38,21 @@ from cutlass.cute.runtime import make_fake_compact_tensor
 from .primitives import (
     ACTIVE_STAGE,
     LAMPORT_GENERATIONS,
-    NEGATIVE_ZERO_BF16_BITS,
+    BF16_EMPTY,
     NEXT_STAGE,
     QUAD_BF16,
     VEC_BF16,
     current_cu_stream,
     f32_to_bf16_bits,
-    fragment_has_negative_zero,
+    fragment_has_bf16_sentinel,
     global_timer_ns,
     load_global_bf16_as_f32,
     load_global_u32x2,
     load_global_u32x4,
     load_volatile_u32,
     make_fake_dynamic_compact_tensor,
-    sanitize_negative_zero_u32x2,
-    sanitize_negative_zero_u32x4,
+    escape_bf16_sentinel_u32x2,
+    escape_bf16_sentinel_u32x4,
     shuffle_sync_idx_u32,
     stmc_bf16x2,
     stmc_bf16x4,
@@ -104,8 +104,8 @@ class LamportMailbox:
                 "Muse Spark specialized decode needs NVLink multicast memory"
             )
         self.peers = tuple(int(pointer) for pointer in handle.buffer_ptrs)
-        # Every slot starts as the sentinel, BF16 negative zero.
-        self.tensor.view(torch.int16).fill_(-32768)
+        # Every slot starts as the BF16 quiet NaN sentinel 0xFFFF.
+        self.tensor.view(torch.int16).fill_(-1)
         self.stage_state = torch.zeros(2, dtype=torch.int32, device=device)
         torch.accelerator.synchronize(device)
         dist.barrier(group=group)
@@ -168,7 +168,7 @@ def fetch(values: cute.Tensor, i: cutlass.Constexpr[int], pointer: cute.Pointer)
     for k in cutlass.range_constexpr(4):
         values[i, k] = got[k]
     dirty = Uint32(0)
-    if fragment_has_negative_zero(got):
+    if fragment_has_bf16_sentinel(got):
         dirty = Uint32(1 << i)
     return dirty
 
@@ -257,7 +257,7 @@ def poll_owned_fragment(
     dirty = fragment >= Int32(0)
     while dirty:
         value = load_global_u32x4(source_pointer, volatile=True)
-        dirty = fragment_has_negative_zero(value)
+        dirty = fragment_has_bf16_sentinel(value)
         packed.store(value)
         if dirty:
             deadline = spin_deadline(deadline, timeout_ns)
@@ -345,8 +345,8 @@ class _SharedOnlyPublishDeviceKernel:
                         Int64((shared_output.iterator + element).toint())
                     )
                 )
-                if bits == Uint32(NEGATIVE_ZERO_BF16_BITS):
-                    bits = Uint32(0)
+                if bits == Uint32(BF16_EMPTY):
+                    bits = Uint32(0xFFFE)
             partner_bits = shuffle_sync_idx_u32(
                 bits,
                 Int32(cute.arch.lane_idx() | Int32(1)),
@@ -364,7 +364,7 @@ class _SharedOnlyPublishDeviceKernel:
                     assumed_align=8,
                 )
                 packed_words.store(
-                    sanitize_negative_zero_u32x2(load_global_u32x2(pointer))
+                    escape_bf16_sentinel_u32x2(load_global_u32x2(pointer))
                 )
         else:
             packed_words = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
@@ -378,7 +378,7 @@ class _SharedOnlyPublishDeviceKernel:
                     assumed_align=16,
                 )
                 packed_words.store(
-                    sanitize_negative_zero_u32x4(load_global_u32x4(pointer))
+                    escape_bf16_sentinel_u32x4(load_global_u32x4(pointer))
                 )
 
         stage = load_volatile_u32(stage_state.iterator + NEXT_STAGE)

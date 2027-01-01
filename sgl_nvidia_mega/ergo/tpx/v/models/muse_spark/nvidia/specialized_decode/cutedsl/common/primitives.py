@@ -15,8 +15,10 @@
 
 Every Lamport kernel of the package (the boundary gathers, the attention
 boundary, the MoE tail and the unpooler's zero-copy epilogue) is built from
-these. BF16 negative zero (0x8000) marks a slot that has not been written yet;
-a three-generation stage state (`NEXT_STAGE` written by the consumer,
+these. BF16 quiet NaN 0xFFFF marks an unwritten slot. A publisher maps only
+this NaN to quiet NaN 0xFFFE, preserving all finite bits including -0.0.
+As before, the reader tests each halfword separately.
+A three-generation stage state (`NEXT_STAGE` written by the consumer,
 `ACTIVE_STAGE` by the publisher) lets a fast rank publish the next call while
 a slow one still reads the current one.
 """
@@ -43,8 +45,8 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 WARP_SIZE = 32
 VEC_BF16 = 8
 QUAD_BF16 = 4
-NEGATIVE_ZERO_BF16_BITS = 0x8000
-NEGATIVE_ZERO_BF16_PAIR = 0x80008000
+BF16_EMPTY = 0xFFFF
+BF16_EMPTY_PAIR = 0xFFFFFFFF
 # CUTLASS cute::TMA::CacheHintSm100::EVICT_FIRST policy descriptor.
 L2_EVICT_FIRST = 0x12F0000000000000
 
@@ -279,7 +281,7 @@ def store_global_u16_bits(address: Int64, value: Uint32, *, loc=None, ip=None) -
 
 @dsl_user_op
 def store_lamport_sentinel_u32x4(address: Int64, *, loc=None, ip=None) -> None:
-    sentinel = Uint32(NEGATIVE_ZERO_BF16_PAIR).ir_value(loc=loc, ip=ip)
+    sentinel = Uint32(BF16_EMPTY_PAIR).ir_value(loc=loc, ip=ip)
     _asm(
         None,
         [address.ir_value(loc=loc, ip=ip), sentinel, sentinel, sentinel, sentinel],
@@ -528,8 +530,8 @@ def bf16x4_to_packed_u32x2(values, *, loc=None, ip=None):
 
 
 @dsl_user_op
-def packed_negative_zero_bf16x8(*, loc=None, ip=None):
-    word = Uint32(NEGATIVE_ZERO_BF16_PAIR).ir_value(loc=loc, ip=ip)
+def packed_empty_bf16x8(*, loc=None, ip=None):
+    word = Uint32(BF16_EMPTY_PAIR).ir_value(loc=loc, ip=ip)
     packed = vector.from_elements(
         ir.VectorType.get([4], T.i32(), loc=loc),
         [word, word, word, word],
@@ -540,41 +542,41 @@ def packed_negative_zero_bf16x8(*, loc=None, ip=None):
 
 
 @cute.jit
-def sanitize_negative_zero_u32x4(packed):
+def escape_bf16_sentinel_u32x4(packed):
     sanitized = cute.make_rmem_tensor(cute.make_layout((4,)), Uint32)
     for index in cutlass.range_constexpr(4):
-        sanitized[index] = sanitize_negative_zero_u32(packed[index])
+        sanitized[index] = escape_bf16_sentinel_u32(packed[index])
     return sanitized.load()
 
 
 @cute.jit
-def sanitize_negative_zero_u32(word: Uint32) -> Uint32:
+def escape_bf16_sentinel_u32(word: Uint32) -> Uint32:
     low = Uint16(word & Uint32(0xFFFF))
     high = Uint16(word >> Uint32(16))
-    if low == Uint16(NEGATIVE_ZERO_BF16_BITS):
-        word = word & Uint32(0xFFFF0000)
-    if high == Uint16(NEGATIVE_ZERO_BF16_BITS):
-        word = word & Uint32(0x0000FFFF)
+    if low == Uint16(BF16_EMPTY):
+        word = word ^ Uint32(0x00000001)
+    if high == Uint16(BF16_EMPTY):
+        word = word ^ Uint32(0x00010000)
     return word
 
 
 @cute.jit
-def sanitize_negative_zero_u32x2(packed):
+def escape_bf16_sentinel_u32x2(packed):
     sanitized = cute.make_rmem_tensor(cute.make_layout((2,)), Uint32)
     for index in cutlass.range_constexpr(2):
-        sanitized[index] = sanitize_negative_zero_u32(packed[index])
+        sanitized[index] = escape_bf16_sentinel_u32(packed[index])
     return sanitized.load()
 
 
 @cute.jit
-def fragment_has_negative_zero(packed):
+def fragment_has_bf16_sentinel(packed):
     dirty = False
     for index in cutlass.range_constexpr(4):
         word = packed[index]
         dirty = (
             dirty
-            | (Uint16(word & Uint32(0xFFFF)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
-            | (Uint16(word >> Uint32(16)) == Uint16(NEGATIVE_ZERO_BF16_BITS))
+            | (Uint16(word & Uint32(0xFFFF)) == Uint16(BF16_EMPTY))
+            | (Uint16(word >> Uint32(16)) == Uint16(BF16_EMPTY))
         )
     return dirty
 

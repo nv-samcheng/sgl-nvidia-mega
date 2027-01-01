@@ -78,7 +78,7 @@ from sgl_nvidia_mega.ergo.tpx.v.models.muse_spark.nvidia.specialized_decode.cute
     mul_rn,
     load_global_u32x4,
     load_volatile_u32,
-    sanitize_negative_zero_u32,
+    escape_bf16_sentinel_u32,
     store_global_u32x2,
 )
 
@@ -1264,7 +1264,7 @@ class PersistentRoutedMoE:
                     hi = Uint32(bits[j + 4]) | (Uint32(bits[j + 6]) << Uint32(16))
                     store_global_u32x2(
                         ptrs[j] + offset,
-                        (sanitize_negative_zero_u32(lo), sanitize_negative_zero_u32(hi)),
+                        (escape_bf16_sentinel_u32(lo), escape_bf16_sentinel_u32(hi)),
                     )
 
     @cute.jit
