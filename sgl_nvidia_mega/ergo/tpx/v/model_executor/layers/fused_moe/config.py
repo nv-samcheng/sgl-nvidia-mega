@@ -1,0 +1,1 @@
+class FusedMoEConfig: pass
