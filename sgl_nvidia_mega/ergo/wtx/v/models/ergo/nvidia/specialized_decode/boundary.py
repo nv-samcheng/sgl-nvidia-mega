@@ -139,7 +139,7 @@ GROUPS = 3
 GROUP_PARTS = TP_PARTS // GROUPS
 
 
-# ---- g23: FP32 route partials and MegaMoE / SGLang numerics ----
+# ---- FP32 route partials and MegaMoE / SGLang numerics ----
 RW = 2 * H  # route mailbox row width in BF16 units (H FP32)
 RTHREADS = 256
 SENT32 = 0xFFFFFFFF

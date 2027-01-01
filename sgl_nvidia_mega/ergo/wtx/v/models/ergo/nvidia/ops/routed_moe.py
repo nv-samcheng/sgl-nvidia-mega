@@ -93,13 +93,13 @@ INTERMEDIATE = ERGO_CONFIG["moe_intermediate_size"] // PERSISTENT_MOE_TP
 # One 128-row scale atom (512 bytes) for each 128 columns of an FC2 input tile.
 FC2_SCALE_BYTES = INTERMEDIATE // 128 * 512
 TILE = 8
-# g27: steps with many rows group up to 32 tokens of one expert per tile, so a hot
+# Steps with many rows group up to 32 tokens of one expert per tile, so a hot
 # expert's weights stream once. Per-token arithmetic is unchanged.
 WIDE_TILE = 32
-CTAS = 0  # g06: grid override for tuning; 0 keeps the upstream choice
-# g23: 4 = FP32 FC2 partials (compliant), 2 = BF16 partials (diagnostic only).
-WIDTH = 4  # keep 4: g41 RULES 2.4
-# g23: True = DeepGEMM MegaMoE post-ReLU^2 scale rule, False = vLLM's.
+CTAS = 0  # Grid override for tuning; 0 keeps the upstream choice
+# 4 = FP32 FC2 partials (compliant), 2 = BF16 partials (diagnostic only).
+WIDTH = 4  # keep 4
+# True = DeepGEMM MegaMoE post-ReLU^2 scale rule, False = vLLM's.
 MEGA_SCALE = True  # keep True
 WORK_STAGES = 4
 TMEM_COLUMNS = 128
