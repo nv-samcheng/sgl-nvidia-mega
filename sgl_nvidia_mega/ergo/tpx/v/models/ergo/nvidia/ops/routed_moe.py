@@ -215,8 +215,40 @@ def load_early_i64(address: Int64, *, loc=None, ip=None) -> Int64:
     return Int64(_ordered("ld.global.b64 $0, [$1];", "=l,l", (Int64(address),), loc, ip, T.i64()))
 
 
+@dsl_user_op
+def mc_store_u32(address: Int64, v: Uint32, *, loc=None, ip=None) -> None:
+    _ordered("multimem.st.relaxed.sys.global.bf16x2 [$0], $1;", "l,r", (Int64(address), Uint32(v)), loc, ip)
+
+
+@dsl_user_op
+def spread4(n: Uint32, *, loc=None, ip=None) -> Uint32:
+    """bit i of n -> bit 7 of byte i."""
+    return Uint32(_asm(T.i32(), _ir([Uint32(n)], loc=loc, ip=ip),
+        "{\n\t.reg .b32 t;\n\tand.b32 t, $1, 15;\n\tmul.lo.u32 t, t, 0x10204080;\n\tand.b32 $0, t, 0x80808080;\n\t}",
+        "=r,r", side_effects=False, loc=loc, ip=ip))
+
+
+FRAG_EPI = None  # (asm, constraints, smem bytes, clear asm, clear constraints); set by sparse/frag.py
+
+
+@dsl_user_op
+def frag_epi(prm: Int64, d: Int64, s: Int64, lim: Int64, smem: Int32, slot: Int32, *, loc=None, ip=None) -> None:
+    _ordered(FRAG_EPI[0], FRAG_EPI[1], (Int64(prm), Int64(d), Int64(s), Int64(lim), Int32(smem), Int32(slot)), loc, ip)
+
+
+@dsl_user_op
+def frag_clr(prm: Int64, on: Int32, *, loc=None, ip=None) -> None:
+    _ordered(FRAG_EPI[3], FRAG_EPI[4], (Int64(prm), Int32(on)), loc, ip)
+
+
 class PersistentRoutedMoE:
-    def __init__(self, width=4, mega_scale=True, tile=TILE, late_claim=False):
+    def __init__(self, width=4, mega_scale=True, tile=TILE, late_claim=False, gather=False):
+        # gather == "frag": FC1 only; the last job of each tile encodes and multicasts its live channels.
+        self.frag = gather == "frag"
+        gather = bool(gather)
+        # gather: FC1 only, intermediate multicast to every rank (sparse W2).
+        self.gather = gather
+        assert not gather or (tile == TILE and mega_scale)
         self.width, self.mega_scale = width, mega_scale
         self.late_claim = late_claim
         self.cta_m, self.cta_n, self.cta_k = 128, tile, 256
@@ -483,6 +515,9 @@ class PersistentRoutedMoE:
         sB = smem.allocate_tensor(self.b_dtype, b.outer, 128, b.inner)
         sSFA = smem.allocate_tensor(self.sf_dtype, sfa, 128)
         sSFB = smem.allocate_tensor(self.sf_dtype, sfb, 128)
+        if cutlass.const_expr(self.frag):
+            fbuf = smem.allocate_tensor(Int32, cute.make_layout((FRAG_EPI[2] + 3) // 4), 128)
+            outputs = (*outputs, Int32(fbuf.iterator.toint()))
 
         # The first job is claimed too, not fixed per CTA: every resident CTA
         # could otherwise wait in FC2 for a producer that isn't scheduled. This
@@ -497,6 +532,8 @@ class PersistentRoutedMoE:
         tiles = num_tiles[0]
         fc1_jobs = tiles * self.fc1_tiles
         total_jobs = fc1_jobs + tiles * self.fc2_tiles
+        if cutlass.const_expr(self.gather):
+            total_jobs = fc1_jobs
         thr_mma = tiled_mma.get_slice(Int32(0))
         tmem_addr = storage.tmem_base_ptr.ptr
         acc_shape = tiled_mma.partition_shape_C((self.cta_m, self.cta_n))
@@ -655,6 +692,11 @@ class PersistentRoutedMoE:
                 self.epilogue(*args)
             else:
                 self.wide_epilogue(*args)
+
+        if cutlass.const_expr(self.frag):
+            if warp_idx == 3:
+                # The idle warp re-arms the previous call's fragment buffer.
+                frag_clr(Int64(outputs[2][0].iterator.toint()), outputs[2][2])
 
         # All four epilogue warps must finish reading TMEM before its owner frees it.
         cute.arch.barrier()
@@ -1063,6 +1105,11 @@ class PersistentRoutedMoE:
         destinations, stage_state, stage_stride = outputs[2]
         stage = Int32(load_volatile_u32(stage_state.iterator + NEXT_STAGE))
         stage_offset = stage * stage_stride
+        mcbase = Int64(0)
+        if cutlass.const_expr(self.gather and not self.frag):
+            # destinations[0] = multicast base of this rank's 512 channels, [1] = stage stride in bytes
+            d0 = Int64(destinations.iterator.toint())
+            mcbase = load_early_i64(d0) + Int64(stage) * load_early_i64(d0 + 8)
         coord_c = cute.make_identity_tensor((HIDDEN, row_limits.shape[0] * TILE, 1))
         tCcC = tiled_mma.get_slice(Int32(0)).partition_C(
             cute.local_tile(coord_c, (self.cta_m, self.cta_n), (None, None, None))
@@ -1090,19 +1137,23 @@ class PersistentRoutedMoE:
             if job < fc1_jobs:
                 n_tile = job // self.fc1_tiles
                 m_tile = job % self.fc1_tiles
-                self.store_fc1(tDrAcc, outputs, row_limits, n_tile, m_tile)
-                # One lane publishes the stores of all four warps.
-                cute.arch.barrier(barrier_id=BAR_FC1_STORE, number_of_threads=128)
-                if epi_tid == 0:
-                    cute.arch.fence_proxy("async.global")
-                    cute.arch.red(
-                        tile_counters.iterator + n_tile,
-                        Uint32(1),
-                        op="add",
-                        dtype="u32",
-                        sem="release",
-                        scope="gpu",
-                    )
+                self.store_fc1(tDrAcc, outputs, row_limits, n_tile, m_tile, mcbase)
+                if cutlass.const_expr(self.frag):
+                    frag_epi(Int64(destinations.iterator.toint()), Int64(outputs[0].iterator.toint()),
+                             Int64(outputs[1].iterator.toint()), Int64(row_limits.iterator.toint()), outputs[3], n_tile)
+                else:
+                    # One lane publishes the stores of all four warps.
+                    cute.arch.barrier(barrier_id=BAR_FC1_STORE, number_of_threads=128)
+                    if epi_tid == 0:
+                        cute.arch.fence_proxy("async.global")
+                        cute.arch.red(
+                            tile_counters.iterator + n_tile,
+                            Uint32(1),
+                            op="add",
+                            dtype="u32",
+                            sem="release",
+                            scope="gpu",
+                        )
             else:
                 n_tile = (job - fc1_jobs) // self.fc2_tiles
                 m_tile = (job - fc1_jobs) % self.fc2_tiles
@@ -1117,8 +1168,8 @@ class PersistentRoutedMoE:
             queue_read.advance()
 
     @cute.jit
-    def store_fc1(self, tDrAcc, outputs, row_limits, n_tile, m_tile):
-        fc2_words, fc2_scales, _ = outputs
+    def store_fc1(self, tDrAcc, outputs, row_limits, n_tile, m_tile, mcbase):
+        fc2_words, fc2_scales = outputs[0], outputs[1]
         warp = (
             cute.arch.make_warp_uniform(cute.arch.warp_idx()) - self.first_epilogue_warp
         )
@@ -1166,9 +1217,15 @@ class PersistentRoutedMoE:
                     lo = quantize_e4m3x2(tDrAcc[t], tDrAcc[2 + t], inverse_bits)
                     hi = quantize_e4m3x2(tDrAcc[4 + t], tDrAcc[6 + t], inverse_bits)
                 word = m_tile * 32 + warp * 8 + lane // 4
-                fc2_words[row0 + token, word] = Uint32(lo) | (Uint32(hi) << Uint32(16))
-                if lane < 4:
-                    fc2_scales[n_tile, m_tile * 512 + token * 16 + warp] = Uint8(code)
+                if cutlass.const_expr(self.gather and not self.frag):
+                    # [slot][8][4096]; the scale byte rides in the sign bits of eight codes.
+                    nib = (code >> Uint32(4 * ((lane // 4) & 1))) & Uint32(15)
+                    val = Uint32(lo) | (Uint32(hi) << Uint32(16)) | spread4(nib)
+                    mc_store_u32(mcbase + Int64(row0 + token) * 4096 + Int64(word * 4), val)
+                else:
+                    fc2_words[row0 + token, word] = Uint32(lo) | (Uint32(hi) << Uint32(16))
+                    if lane < 4:
+                        fc2_scales[n_tile, m_tile * 512 + token * 16 + warp] = Uint8(code)
 
     @cute.jit
     def store_fc2(self, tDrAcc, tDcC, destinations, stage_offset, row_limit):
@@ -1385,7 +1442,7 @@ def compiled_moe(tile=TILE, late_claim=False):
 
 
 @cache
-def _compiled_moe(width, mega_scale, tile=TILE, late_claim=False):
+def _compiled_moe(width, mega_scale, tile=TILE, late_claim=False, gather=False):
     """One specialization for all token counts and grid sizes."""
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("Compile the routed experts before CUDA graph capture")
@@ -1401,7 +1458,7 @@ def _compiled_moe(width, mega_scale, tile=TILE, late_claim=False):
     ]
 
     return cute.compile(
-        PersistentRoutedMoE(width, mega_scale, tile, late_claim),
+        PersistentRoutedMoE(width, mega_scale, tile, late_claim, gather=gather) if gather else PersistentRoutedMoE(width, mega_scale, tile, late_claim),
         matrix(Uint8, EXPERTS * INTERMEDIATE, HIDDEN // 2, 32),
         matrix(Uint8, EXPERTS * INTERMEDIATE, HIDDEN // 32),
         matrix(Uint8, EXPERTS * HIDDEN, INTERMEDIATE // 2, 32),
@@ -1485,3 +1542,67 @@ def routed_moe(
             # Leave more SMs for the shared expert at small batch sizes.
             CTAS or (128 if num_tokens <= 18 else 140),
         )
+
+
+def compiled_fc1(rows=None):
+    """FC1-only kernels for the sparse W2 path. rows=None compiles all of them."""
+    late = _compiled_moe(WIDTH, MEGA_SCALE, TILE, True, gather=True) if rows is None or rows <= LATE_CLAIM_ROWS else None
+    if rows is not None and late is not None:
+        return late
+    return _compiled_moe(WIDTH, MEGA_SCALE, TILE, False, gather=True)
+
+
+def routed_moe_fc1(x, scales, w1, s1, w2, s2, slot, job_counter, tile_counters, destinations, stage_state, inter, ctas):
+    """FC1 only; multicasts the MXFP8 intermediate (see `gather`). w2, s2 and inter are not read."""
+    assert slot.tile_n == TILE and destinations.numel() >= max_ctas(x.shape[0], TILE) * TILE
+    compiled_fc1(x.shape[0])(
+        w1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
+        s1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
+        w2.view(torch.uint8).view(EXPERTS * HIDDEN, -1),
+        s2.view(torch.uint8).view(EXPERTS * HIDDEN, -1),
+        x.view(torch.uint8),
+        scales,
+        *inter,
+        stage_state,
+        destinations,
+        0,
+        slot.num_non_exiting_ctas,
+        slot.cta_idx_xy_to_batch_idx,
+        slot.cta_idx_xy_to_mn_limit,
+        slot.permuted_idx_to_token_idx,
+        job_counter,
+        tile_counters,
+        ctas,
+    )
+
+
+def compiled_frag(rows=None):
+    """FC1 kernels that emit fragments. rows=None compiles all of them."""
+    late = _compiled_moe(WIDTH, MEGA_SCALE, TILE, True, gather="frag") if rows is None or rows <= LATE_CLAIM_ROWS else None
+    if rows is not None and late is not None:
+        return late
+    return _compiled_moe(WIDTH, MEGA_SCALE, TILE, False, gather="frag")
+
+
+def routed_moe_frag(x, scales, w1, s1, w2, s2, slot, job_counter, tile_counters, destinations, stage_state, inter, ctas, clear=1):
+    """FC1 only; encodes and multicasts fragments (see sparse/frag.py)."""
+    assert slot.tile_n == TILE and destinations.numel() >= max_ctas(x.shape[0], TILE) * TILE
+    compiled_frag(x.shape[0])(
+        w1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
+        s1.view(torch.uint8).view(EXPERTS * INTERMEDIATE, -1),
+        w2.view(torch.uint8).view(EXPERTS * HIDDEN, -1),
+        s2.view(torch.uint8).view(EXPERTS * HIDDEN, -1),
+        x.view(torch.uint8),
+        scales,
+        *inter,
+        stage_state,
+        destinations,
+        clear,
+        slot.num_non_exiting_ctas,
+        slot.cta_idx_xy_to_batch_idx,
+        slot.cta_idx_xy_to_mn_limit,
+        slot.permuted_idx_to_token_idx,
+        job_counter,
+        tile_counters,
+        ctas,
+    )

@@ -171,6 +171,7 @@ class Runtime:
         self.side = torch.cuda.Stream(device=device)
         self.forked, self.routed, self.done = (torch.cuda.Event() for _ in range(3))
         self._views = {}
+        self.group, self.sparse = group, None
 
     def enable_fast_front(self, mode="fused"):
         from .fast_front import FastFront
@@ -183,8 +184,9 @@ class Runtime:
             self.fast2 = FastFront2(self.device)
             logger.info("Ergo TP experts schedule enabled")
 
-    def views(self, m):
-        tile = WIDE_TILE if WIDE_ROWS and m >= WIDE_ROWS else TILE
+    def views(self, m, tile=None):
+        if tile is None:
+            tile = WIDE_TILE if WIDE_ROWS and m >= WIDE_ROWS else TILE
         v = self._views.get((m, tile))
         if v is None:
             t = self.rm.max_ctas(m, tile)
@@ -206,6 +208,13 @@ class Runtime:
     def bind(self, weights, gain, post_w, branch_c, residual_c, next_w, shared_w, eps, scale):
         return Layer(self, weights, gain, (post_w, branch_c, residual_c, next_w, shared_w), eps, scale)
 
+    def enable_sparse(self):
+        """Collective."""
+        from .sparse import chain
+
+        self.sparse = chain.Chain(self, self.group)
+        return self.sparse
+
 
 class Layer:
     def __init__(self, rt, weights, gain, norms, eps, scale):
@@ -215,11 +224,13 @@ class Layer:
         self.norms = norms
         self.bound = rt.fb.bind(float(eps), norms, (self.gain, 0, float(eps)))
         self.job = torch.zeros(1, dtype=torch.int32, device=rt.device)
+        self.eps, self.sp = eps, None
 
     def forward(self, x, res, router, bias, shared, num_non_padded=None, mode="overlap", ctas=0, inplace=True):
         """(new fp32 residual, bf16 next input). router(x) -> fp32 logits; shared(x) -> this rank's partial."""
         rt, m = self.rt, x.shape[0]
-        slot, counters, ids, wts, perm, q, sf = rt.views(m)
+        sp = self.sp if self.sp is not None and rt.sparse.covers(self, m) else None
+        slot, counters, ids, wts, perm, q, sf = rt.views(m, TILE if sp is not None else None)
         overlap = mode != "serial"
         plan = schedule(m) if overlap and rt.fast2 is not None and rt.front_mode in ("auto", "fused") else None
         late, front2, first, grid = plan or (False, None, False, 0)
@@ -246,6 +257,8 @@ class Layer:
         else:
             front = rt.front if fm == "base" else rt.fast
             (front.run if slot.tile_n == TILE else front.run_wide)(x, router(x), bias, num_non_padded, *bufs)
+        if sp is not None:
+            return self._forward_sparse(sp, x, res, shared, sh, overlap, inplace, slot, counters, q, sf)
         if overlap:
             rt.routed.record()
             rt.rm.routed_moe(q, sf, *self.w, slot, self.job, counters, rt.dest, rt.stage, rt.stride)
@@ -285,3 +298,37 @@ class Layer:
         rt.rm.routed_moe(q, sf, *self.w, slot, self.job, counters, rt.dest, rt.stage, rt.stride)
         zero = torch.zeros_like(x)
         return self.bound.parts(perm, i, w, torch.empty_like(x), torch.empty_like(x), shared=zero)[1]
+
+    def _forward_sparse(self, sp, x, res, shared, sh, overlap, inplace, slot, counters, q, sf):
+        rt = self.rt
+        if overlap:
+            sp.experts(q, sf, slot, counters, rt.rm.CTAS)
+            with torch.cuda.stream(rt.side):
+                if sh is None:
+                    rt.forked.wait()
+                    sh = shared(x).contiguous()
+                sp.send(sh)
+                rt.done.record()
+            rt.done.wait()
+            sh.record_stream(torch.cuda.current_stream())
+        else:
+            sh = shared(x).contiguous()
+            sp.send(sh)
+            sp.experts(q, sf, slot, counters, rt.rm.CTAS)
+        sp.combine(x.shape[0])
+        out_res = res if inplace and res.is_contiguous() and res.data_ptr() % 32 == 0 else res.clone(memory_format=torch.contiguous_format)
+        out = torch.empty_like(x)
+        self.bound.run(None, out_res, out)
+        return out_res, out
+
+    def routed_sparse(self, x, ids, weights, shared=None):
+        """(reduced shared, routed) through the sparse path for given routes (startup check)."""
+        rt, m = self.rt, x.shape[0]
+        slot, counters, i, w, perm, q, sf = rt.views(m, TILE)
+        i.copy_(ids)
+        w.copy_(weights)
+        front = rt.fast or rt.front
+        front.run(x, None, self.norms[0][:E], None, q, sf, i, w, rt.meta, rt.slots, rt.dest, rt.ticket, self.scale)
+        self.sp.send(torch.zeros_like(x) if shared is None else shared)
+        self.sp.experts(q, sf, slot, counters, default_ctas(m, False))
+        return self.sp.parts(m)
