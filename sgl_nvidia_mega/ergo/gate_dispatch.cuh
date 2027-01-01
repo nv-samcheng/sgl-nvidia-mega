@@ -29,6 +29,10 @@ struct GateDispatchParams {
   uint8_t* sf;
   int64_t* out_ids;
   float* out_weights;
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+  // Optional [256] logical -> physical expert id table (EP replica slot layouts).
+  const int32_t* phys;
+#endif
   uint32_t rows;
   uint32_t launch_rows;
   uint32_t sf_stride;
@@ -102,7 +106,11 @@ SGL_DEVICE void route(const GateDispatchParams& p, uint32_t row) {
   float w;
   asm("div.full.f32 %0, %1, %2;" : "=f"(w) : "f"(weight), "f"(norm));
   if (lane < 8) {
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+    p.out_ids[row * 8 + lane] = p.phys ? p.phys[index] : index;
+#else
     p.out_ids[row * 8 + lane] = index;
+#endif
     p.out_weights[row * 8 + lane] = __fmul_rn(w * 2.8284271247461903f, 1.0f);
   }
 }
@@ -150,7 +158,12 @@ struct ErgoGateDispatch {
   using View = tvm::ffi::TensorView;
   static void run(const View x, const View scores, const View bias,
                   const View q, const View sf, const View out_ids, const View out_weights,
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+                  int64_t launch_rows, int64_t threads, const tvm::ffi::Optional<View> num_non_padded,
+                  const tvm::ffi::Optional<View> phys_ids) {
+#else
                   int64_t launch_rows, int64_t threads, const tvm::ffi::Optional<View> num_non_padded) {
+#endif
     using namespace host;
     auto dev = SymbolicDevice{};
     dev.set_options<kDLGPU>();
@@ -175,11 +188,25 @@ struct ErgoGateDispatch {
                    "invalid Ergo padding count");
       count = static_cast<const int32_t*>(n.data_ptr());
     }
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+    const int32_t* phys = nullptr;
+    if (phys_ids.has_value()) {
+      const auto& t = phys_ids.value();
+      RuntimeCheck(is_type<int32_t>(t.dtype()) && t.numel() == 256 && t.device().device_type == kDLCUDA &&
+                       t.device().device_id == x.device().device_id,
+                   "invalid Ergo physical id table");
+      phys = static_cast<const int32_t*>(t.data_ptr());
+    }
+#endif
     const GateDispatchParams p{
         static_cast<const bf16_t*>(x.data_ptr()), static_cast<const float*>(scores.data_ptr()),
         static_cast<const float*>(bias.data_ptr()), count, static_cast<fp8_e4m3_t*>(q.data_ptr()),
         static_cast<uint8_t*>(sf.data_ptr()), static_cast<int64_t*>(out_ids.data_ptr()),
+#ifdef SGLANG_ERGO_EP8_OWNER_SLOTS
+        static_cast<float*>(out_weights.data_ptr()), phys, static_cast<uint32_t>(m.unwrap()),
+#else
         static_cast<float*>(out_weights.data_ptr()), static_cast<uint32_t>(m.unwrap()),
+#endif
         static_cast<uint32_t>(launch_rows), static_cast<uint32_t>(sf.stride(0) * 4)};
     const auto blocks = p.launch_rows + (p.rows * 1024) / threads;
     const auto fn = threads == 128 ? ergo_gate_dispatch<128, PDL> : ergo_gate_dispatch<256, PDL>;

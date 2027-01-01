@@ -22,11 +22,12 @@ SGLANG_READS = {
 
 
 @cache_once
-def _module():
+def _module(owner_slots: bool = False):
     args = make_cpp_args(is_arch_support_pdl())
     module = load_jit(
-        "ergo_gate_dispatch",
+        "ergo_gate_dispatch_ep8_owner" if owner_slots else "ergo_gate_dispatch",
         *args,
+        extra_cuda_cflags=["-DSGLANG_ERGO_EP8_OWNER_SLOTS=1"] if owner_slots else None,
         cuda_files=[str(Path(__file__).with_suffix(".cuh").resolve())],
         cuda_wrappers=[("run", f"ergo::ErgoGateDispatch<{args}>::run")],
     )
@@ -47,9 +48,12 @@ def gate_dispatch(
     launch_rows,
     threads=128,
     num_token_non_padded=None,
+    phys_ids=None,
 ):
-    """Ergo 256-expert sigmoid top-8 and 32-value FP8 block quantization."""
-    _module().run(
+    """Ergo 256-expert sigmoid top-8 and 32-value FP8 block quantization.
+    ``phys_ids``: optional int32 [256] table written instead of the logical ids."""
+    module = _module(True) if phys_ids is not None else _module()
+    module.run(
         x,
         scores,
         bias,
@@ -60,4 +64,5 @@ def gate_dispatch(
         launch_rows,
         threads,
         num_token_non_padded,
+        *((phys_ids,) if phys_ids is not None else ()),
     )
