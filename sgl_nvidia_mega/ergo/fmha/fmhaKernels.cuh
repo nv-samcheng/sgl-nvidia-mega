@@ -35,7 +35,7 @@
 #include "cuda_runtime_api.h"
 #include "flashInferMetaInfo.h"
 #include "fmhaReduction.h"
-#include "fmhaRunnerParams.h"
+#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
 #include "kernelParams.h"
 #include "lse.cuh"
 

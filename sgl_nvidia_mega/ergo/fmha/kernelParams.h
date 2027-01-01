@@ -31,7 +31,7 @@
 
 #include "flashinfer/utils.cuh"
 #include "flashinfer/trtllm/common.h"
-#include "fmhaRunnerParams.h"
+#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 

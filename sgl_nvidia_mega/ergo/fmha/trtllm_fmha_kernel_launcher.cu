@@ -17,7 +17,7 @@
 #include <flashinfer/exception.h>
 #include <flashinfer/trtllm/common.h>
 #include "decoder_impl_common.h"
-#include "fmhaRunnerParams.h"
+#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
 #include <tvm/ffi/container/variant.h>
 
 #include <algorithm>

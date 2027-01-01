@@ -21,7 +21,7 @@
 
 #include "flashinfer/exception.h"
 #include "fmhaKernels.cuh"
-#include "fmhaRunnerParams.h"
+#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
 
 class TllmGenFmhaRunner {
  public:

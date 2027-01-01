@@ -18,7 +18,7 @@
 #pragma once
 
 #include "flashInferMetaInfo.h"
-#include "fmhaRunnerParams.h"
+#include <flashinfer/trtllm/fmha/fmhaRunnerParams.h>
 #include "kernelParams.h"
 
 namespace tensorrt_llm {
