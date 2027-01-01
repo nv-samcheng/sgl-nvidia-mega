@@ -1,5 +1,5 @@
-// Direct-consumption sparse W2 (g47). Reads the 8 per-rank fragments of each slot straight from the mailbox.
-// Main loop derived from g02 w2.cuh / g25 sw10. N=16 with MN-major B, so a record is one B row.
+// Direct-consumption sparse W2. Reads the 8 per-rank fragments of each slot straight from the mailbox.
+// Main loop derived from w2.cuh. N=16 with MN-major B, so a record is one B row.
 #pragma once
 #include "fbase.cuh"
 #include "ffmt.cuh"

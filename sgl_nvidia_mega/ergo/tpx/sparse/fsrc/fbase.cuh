@@ -1,4 +1,4 @@
-// Common device helpers (from g02's k1.cuh).
+// Common device helpers (from k1.cuh).
 #pragma once
 #include <cstdint>
 #include <cuda_runtime.h>

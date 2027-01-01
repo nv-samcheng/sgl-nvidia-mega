@@ -1,6 +1,6 @@
 // Sparse W2: y[row][1024] = sum_k W[e][n][k] * a[row][k] over the slot's live channels.
 // tcgen05 mxf8f6f4, MN-major channel-gathered A decoded from e2m1 to e4m3, FP32 accumulation.
-// Derived from g25's sw9/sw10. Device-side stream-K; split pieces accumulate with FP32 atomics into
+// Device-side stream-K; split pieces accumulate with FP32 atomics into
 // a zeroed y (the combine kernel re-zeroes every row it reads).
 #pragma once
 #include "k1.cuh"
@@ -209,7 +209,7 @@ __global__ void __launch_bounds__(NTHR, 1) w2_k(W2Args A) {
     const int lt = tid - 32 * L0;
     constexpr int LT = 32 * LW;
     int st = 0; u32 ph = 0;
-    // fp4 decode, g25 sw10 loop: flattened pipeline across items, branchless scale unpack.
+    // fp4 decode: flattened pipeline across items, branchless scale unpack.
     constexpr int CPR = ROWS / 32, TOT = KS * CPR, PER = TOT / LT;
     static_assert(TOT % LT == 0 && PER >= 1 && BB / 16 <= LT);
     const int cch = lt % CPR, kq = (lt / CPR) * PER, m = cch >> 2, c = (cch & 3) * 2;
