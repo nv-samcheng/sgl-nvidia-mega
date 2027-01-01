@@ -1,0 +1,7 @@
+Based on sgl-project/DeepGEMM d66c3ada7739c496c23638f93e0b3b3ec761adf0.
+DeepGEMM Copyright (c) 2025 DeepSeek. See LICENSE.
+The SGLang torch.library bindings are distributed with LICENSE.sgl.
+The NVIDIA Ergo MegaMoE changes are licensed under the MIT License.
+The distribution includes the CUDA implementations for ReLU2 with per-expert
+normalization, local grid combine and wide EP groups. The wheel build uses
+unmodified CUTLASS and DeepJIT headers with their respective licenses.

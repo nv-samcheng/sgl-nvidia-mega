@@ -31,3 +31,13 @@ flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py at v0.7.0.post1
 FlashInfer
 Copyright 2025-2026 NVIDIA
 Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)
+
+sgl_nvidia_mega/ergo/fmha is derived from FlashInfer
+7ac8e6a88583dbb9ca027ba25e1787a8305cfd08 (Apache-2.0). Original copyrights
+are retained. Changes include independent local headers and K-only V descriptors.
+
+sgl_nvidia_mega/ergo/decode derives the native planning, PDL release, and
+reduction implementations from FlashInfer 0.7.7, Apache-2.0.
+FlashInfer
+Copyright 2025-2026 NVIDIA
+Copyright 2023-2026 FlashInfer community (https://flashinfer.ai/)

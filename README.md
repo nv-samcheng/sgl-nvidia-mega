@@ -354,3 +354,31 @@ Open a pull request against `main`. The PR title follows `[Type] scope: title` (
 ## License
 
 Apache License 2.0. See `LICENSE` and `NOTICE`.
+
+## Amazon Ergo on GB300
+
+The Ergo runtime calls the operators directly. It does not use the optional
+whole-model megakernel plugin. Build both distributions from this checkout
+with the matching SGLang image's Dockerfile.ergo. The build requires CUDA
+13.4 development tools, Torch 2.15.0+cu134, Git, a C++20 compiler supporting
+std::format, setuptools 77 or newer, and wheel. The build fetches the two
+public header revisions in ergo_deepgemm/setup.py and packages them with the
+compiled extension. No submodule, prebuilt private library or external source
+tree is needed.
+
+To test the wheels in a compatible development environment with FlashInfer
+0.7.7 and CuTe DSL 4.8.0, run from the parent of the checkout.
+
+```bash
+python -m pip wheel --no-build-isolation --no-deps ./sgl-nvidia-mega/ergo_deepgemm ./sgl-nvidia-mega -w wheels
+python -m pip install --no-deps wheels/sgl_deep_gemm-*.whl wheels/sgl_nvidia_mega-*.whl
+python -I sgl-nvidia-mega/test_ergo_install.py
+```
+
+The native DeepGEMM library registers Torch operators. The ReLU2 dispatch
+uses the standard, grid-local or wide EP source for the matching layout.
+FlashInfer provides the standard primitives, public cubins and TVM FFI.
+The K-only descriptor, per-plan early release and wide reduction live in
+this package. Source specialization uses the normal framework JIT on first
+use. The install test checks API and packaging. GPU numerical verification
+is a separate deployment gate.
