@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GB300 K-only paged decode with independent K and V tensor maps."""
+"""GB300 paged decode for BF16 draft and K-only FP8 target attention."""
 
 from functools import lru_cache
 from pathlib import Path
@@ -65,7 +65,13 @@ def decode(
     kv_cache_sf=None,
     mask=None,
     bf16q_fp8kv_transform_mode="k_only",
+    split_sm_count=None,
 ):
+    """Use a caller-local split budget for both the counter buffer and the launch."""
+    if split_sm_count is not None and (
+        type(split_sm_count) is not int or split_sm_count <= 0
+    ):
+        raise ValueError("split_sm_count must be a positive integer")
     import torch
     from flashinfer.decode import (
         _get_trtllm_gen_bmm1_scale_arg,
@@ -77,15 +83,17 @@ def decode(
     k, v = kv_cache if isinstance(kv_cache, (tuple, list)) else kv_cache.unbind(dim=1)
     if (
         backend not in ("auto", "trtllm-gen")
-        or bf16q_fp8kv_transform_mode != "k_only"
         or query.dtype != torch.bfloat16
-        or k.dtype != torch.float8_e4m3fn
+        or (k.dtype, bf16q_fp8kv_transform_mode)
+        not in ((torch.float8_e4m3fn, "k_only"), (torch.bfloat16, None))
         or k.dtype != v.dtype
         or out_dtype not in (None, torch.bfloat16)
         or kv_cache_sf is not None
         or mask is not None
     ):
-        raise ValueError("Expected dense causal BF16 Q, FP8 E4M3 K/V and BF16 output")
+        raise ValueError(
+            "Expected dense causal BF16 Q/output and K-only FP8 E4M3 or native BF16 K/V"
+        )
     if out is None:
         out = torch.empty_like(query)
     if (
@@ -101,14 +109,23 @@ def decode(
     else:
         max_q_len = q_len_per_req
         batch = query.size(0) // q_len_per_req
-    sms = get_device_sm_count(query.device)
+    sms = (
+        get_device_sm_count(query.device) if split_sm_count is None else split_sm_count
+    )
     scale = _get_trtllm_gen_bmm1_scale_arg(bmm1_scale, None, query.device)
     counter = _resolve_trtllm_gen_multi_ctas_kv_counter_buffer(
         multi_ctas_kv_counter_buffer, batch, query.size(1), sms, query.device
     )
     # FlashInfer 0.7.7 paged decode ABI. Mode 1 transforms K only. No output
     # quantization, sparse mask, log-sum-exp output, or FP16 softmax override.
-    _module().trtllm_paged_attention_decode(
+    if k.dtype == torch.bfloat16:
+        # Ordinary BF16 draft attention uses the upstream kernel and no transform.
+        from flashinfer.decode import get_trtllm_gen_fmha_module
+
+        module, transform = get_trtllm_gen_fmha_module(), 0
+    else:
+        module, transform = _module(), 1
+    module.trtllm_paged_attention_decode(
         out,
         None,
         query,
@@ -143,7 +160,7 @@ def decode(
         0,
         False,
         None,
-        1,
+        transform,
         None,
     )
     return out

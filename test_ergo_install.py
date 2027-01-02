@@ -13,7 +13,7 @@ from sgl_nvidia_mega.ergo.decode import policy, wide
 
 def main():
     for dist, package, version in (
-        ("sgl-nvidia-mega", mega, "0.1.0.dev0+ergo.1"),
+        ("sgl-nvidia-mega", mega, "0.1.0.dev0+ergo.2"),
         ("sgl-deep-gemm", deep_gemm, "0.2.9+ergo.1"),
     ):
         meta = metadata.distribution(dist)
@@ -44,6 +44,7 @@ def main():
     ):
         assert (Path(fmha.__file__).parent / source).is_file()
     assert not policy.active()
+    assert "split_sm_count" in inspect.signature(fmha.decode).parameters
     with policy.plan_with(early=True):
         assert policy.active()
         with policy.plan_with(reducer=wide.make_launch(512, 2, True)):

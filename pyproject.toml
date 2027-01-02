@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sgl-nvidia-mega"
-version = "0.1.0.dev0+ergo.1"
+version = "0.1.0.dev0+ergo.2"
 description = "NVIDIA megakernels for SGLang"
 readme = "README.md"
 license = { text = "Apache-2.0" }
