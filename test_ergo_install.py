@@ -3,12 +3,13 @@
 import hashlib
 import inspect
 import json
-from importlib import metadata
+from importlib import import_module, metadata
 from pathlib import Path
 
 import deep_gemm
-import sgl_nvidia_mega
 import torch
+
+import sgl_nvidia_mega
 
 
 def main() -> None:
@@ -25,6 +26,28 @@ def main() -> None:
             raise RuntimeError(f"{dist} is shadowed by {path}")
         packages[dist] = {"version": version, "path": str(path)}
 
+    prims = Path(sgl_nvidia_mega.__file__).resolve().parent / "ergo" / "prims_ts"
+    for source in (
+        "__init__.py",
+        "kernel.py",
+        "launch.py",
+        "reduction.py",
+        "LICENSE",
+        "NOTICE",
+    ):
+        if not (prims / source).is_file():
+            raise FileNotFoundError(prims / source)
+    if metadata.version("flashinfer-python") != "0.7.7":
+        raise RuntimeError("Ergo Prims-TS requires FlashInfer 0.7.7")
+    # The CPU builder may not have a CUDA driver for FlashInfer to import.
+    digest = hashlib.sha256()
+    for name in ("kernel.py", "reduction.py", "launch.py"):
+        digest.update((prims / name).read_bytes())
+    if torch.cuda.is_available():
+        module = import_module("sgl_nvidia_mega.ergo.prims_ts")
+        if module.kernel_digest() != digest.hexdigest():
+            raise RuntimeError("Prims-TS JIT sources do not match the installation")
+
     root = Path(deep_gemm.__file__).resolve().parent
     native = root / "_C.so"
     if str(native) not in torch.ops.loaded_libraries:
@@ -33,7 +56,10 @@ def main() -> None:
         if not (root / "include" / header).is_file():
             raise FileNotFoundError(header)
     api = inspect.signature(deep_gemm.mega.fp8_fp4_mega_moe)
-    if not {"activation", "post_expert_norm_weight", "broadcast_y"} <= api.parameters.keys():
+    if (
+        not {"activation", "post_expert_norm_weight", "broadcast_y"}
+        <= api.parameters.keys()
+    ):
         raise RuntimeError(f"Missing Ergo MegaMoE arguments: {api}")
     if sum(deep_gemm.mega.SMALL_M_FEATURES.values()) & 19 != 19:
         raise RuntimeError("Missing small-M features")
@@ -46,6 +72,7 @@ def main() -> None:
         json.dumps(
             {
                 "packages": packages,
+                "prims_ts": digest.hexdigest(),
                 "native": str(native),
                 "native_sha256": hashlib.sha256(native.read_bytes()).hexdigest(),
                 "policies": policies,
