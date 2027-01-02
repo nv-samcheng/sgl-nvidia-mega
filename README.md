@@ -8,6 +8,10 @@ The package loads as an SGLang [general plugin](https://github.com/sgl-project/s
 
 > **Experimental:** the kernels, the models and setups they cover, and the switch may change.
 
+For Amazon Ergo FP4 on GB300, see [Ergo installation and bit checks](ergo_deepgemm/README.md).
+Those operator paths use the matching SGLang runtime, the Mega wheel and a
+separate native DeepGEMM wheel; they do not require a whole-model plugin.
+
 ## Features
 
 ### Supported Models
