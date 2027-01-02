@@ -12,4 +12,4 @@ without the flag no spec is imported or built. The shared CUDA runtime is in
 ``common``; each model's step code and kernels per ISA are in ``<model>/``.
 """
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.1.0.dev0+ergo.r6"
